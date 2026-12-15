@@ -10,6 +10,7 @@ import { MovimientosTab } from '../cuentas-ahorro/MovimientosTab';
 import { SolicitudesExtTab } from './SolicitudesExtTab';
 import { GeneracionContableTab } from './GeneracionContableTab';
 import { AplicacionPagosTab } from './AplicacionPagosTab';
+import { EstadoCuentaTab } from './EstadoCuentaTab';
 import { fetchMontoAut } from '../../hooks/useCarteraDB';
 
 export interface CarteraCredito {
@@ -50,6 +51,7 @@ const TABS = [
   { id: 'amortizaciones',   label: 'Amortizaciones' },
   { id: 'avisos',           label: 'Avisos de Vencimiento' },
   { id: 'movimientos',      label: 'Movimientos' },
+  { id: 'estado-cuenta',    label: 'Estado de Cuenta' },
   { id: 'solicitudes-ext',  label: 'Solicitudes Extraordinarias' },
   { id: 'contable',         label: 'Generación Contable' },
 ];
@@ -172,6 +174,11 @@ export function CarteraForm({ credito, mode, onBack, conAplicacionPagos = false 
         {activeTab === 'movimientos' && (
           <div className="bg-white border border-gray-300 p-4">
             <MovimientosTab mode={isRO ? 'ver' : 'editar'} accountId={credito.id} />
+          </div>
+        )}
+        {activeTab === 'estado-cuenta' && (
+          <div className="bg-white border border-gray-300 p-4">
+            <EstadoCuentaTab credito={credito} />
           </div>
         )}
         {activeTab === 'solicitudes-ext' && (

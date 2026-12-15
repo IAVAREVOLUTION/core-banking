@@ -7,3 +7,8 @@ node_modules/
 .claude/
 dist/
 nul
+
+# Playwright
+test-results/
+playwright-report/
+e2e/videos/

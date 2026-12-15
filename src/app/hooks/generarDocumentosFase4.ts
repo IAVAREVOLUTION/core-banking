@@ -178,7 +178,7 @@ export function validarPlantillasRequeridas(
   const plantillasActivas = plantillas.filter(p => p.estatus === 'Activo');
 
   // Validar tipos de plantilla en el picklist
-  const tiposValidos = ['solicitud', 'contrato', 'pagare', 'minuta', 'carta-oferta', 'contrato-gpo'];
+  const tiposValidos = ['solicitud', 'contrato', 'pagare', 'minuta', 'carta-oferta', 'contrato-gpo', 'estado-cuenta'];
   const plantillasInvalidas = plantillas.filter(p => !tiposValidos.includes(p.tipoPlantilla));
   if (plantillasInvalidas.length > 0) {
     motivos.push(
