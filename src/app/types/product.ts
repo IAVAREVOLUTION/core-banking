@@ -247,7 +247,7 @@ export interface Comision {
 }
 
 // === Plantillas Institucionales (subtab Plantillas) ===
-export type TipoPlantilla = 'solicitud' | 'contrato' | 'pagare' | 'minuta' | 'carta-oferta' | 'contrato-gpo';
+export type TipoPlantilla = 'solicitud' | 'contrato' | 'pagare' | 'minuta' | 'carta-oferta' | 'contrato-gpo' | 'estado-cuenta';
 
 export interface PlantillaInstitucional {
   id: number;
@@ -262,7 +262,7 @@ export interface PlantillaInstitucional {
   fechaModificacion: string;
 }
 
-export const TIPO_PLANTILLA_OPTIONS: TipoPlantilla[] = ['solicitud', 'contrato', 'pagare', 'minuta', 'carta-oferta', 'contrato-gpo'];
+export const TIPO_PLANTILLA_OPTIONS: TipoPlantilla[] = ['solicitud', 'contrato', 'pagare', 'minuta', 'carta-oferta', 'contrato-gpo', 'estado-cuenta'];
 
 export interface TipoPlantillaOption {
   value: TipoPlantilla;
@@ -316,6 +316,14 @@ export const TIPO_PLANTILLA_CATALOGO: TipoPlantillaOption[] = [
     descripcion: 'Instrumento que documenta la garantía financiera de segundo piso sobre la emisión bursátil',
     icon: '🛡️',
     color: '#7C3AED',
+  },
+  {
+    // Plantilla base: docs/Producto_Credito/EstadoCuenta_plantilla.html
+    value: 'estado-cuenta',
+    label: 'Estado de Cuenta',
+    descripcion: 'Resumen de montos totales, pagados y saldos por concepto, con el detalle de avisos de vencimiento del crédito',
+    icon: '📊',
+    color: '#2E5C91',
   },
 ];
 

@@ -713,6 +713,8 @@ export function SolicitudCreditoList({
         ...(tc.tasaComisionAnualPactada !== undefined ? { tasaComisionAnualPactada: tc.tasaComisionAnualPactada } : {}),
         ...(tc.periodicidadCobroGpo !== undefined ? { periodicidadCobroGpo: tc.periodicidadCobroGpo } : {}),
         ...(tc.plazosProducto !== undefined ? { plazosProducto: tc.plazosProducto } : {}),
+        // Dimensiona la Matriz de Proyecciones del Modelo y Viabilidad Financiera.
+        ...(tc.plazoBonosAnios !== undefined ? { plazoBonosAnios: tc.plazoBonosAnios } : {}),
       };
       saveToSession('new', 'terminos', terminos);
 

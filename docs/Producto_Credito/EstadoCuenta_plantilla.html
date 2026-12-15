@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8" />
+<title>Estado de Cuenta</title>
+
+<!--
+  PLANTILLA: Estado de Cuenta — Crédito Simple
+  Motor: sustitución simple de {{placeholders}} (sin ciclos).
+  - Montos: enviar ya formateados (ej. "$1,250,000.00").
+  - {{porcentaje_pagado}}: número 0-100 sin "%" (se usa en el ancho de la barra).
+  - {{estatus_credito_clase}}: vigente | atraso | liquidado
+  - {{detalle_avisos}}: una fila <tr> por aviso (ver ejemplo en el cuerpo de la tabla).
+-->
+
+<style>
+  @page { size: A4; margin: 0; }
+
+  :root {
+    --primario: #2E5C91;
+    --primario-claro: #4A6FA5;
+    --tinte: #EEF3F9;
+    --borde: #C9D3E0;
+    --texto: #1a1a1a;
+    --tenue: #5b6573;
+    --ok: #2E7D32;
+    --alerta: #B26A00;
+    --error: #C62828;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    font-family: "Helvetica Neue", Arial, sans-serif;
+    margin: 0;
+    color: var(--texto);
+    font-size: 11px;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+
+  .page {
+    width: 210mm;
+    min-height: 297mm;
+    padding: 14mm 15mm 12mm 15mm;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  /* ───────── HEADER ───────── */
+  .header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 10px;
+    border-bottom: 3px solid var(--primario);
+  }
+
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo { height: 40px; }
+  .brand-name { font-weight: 700; font-size: 14px; }
+  .brand small { font-size: 10px; color: var(--tenue); }
+
+  .doc-title { text-align: right; }
+  .doc-title h1 {
+    margin: 0;
+    font-size: 18px;
+    letter-spacing: 2px;
+    color: var(--primario);
+  }
+  .doc-title div { font-size: 10px; color: var(--tenue); margin-top: 2px; }
+
+  /* Banda de fechas */
+  .band {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    background: var(--tinte);
+    border: 1px solid var(--borde);
+    border-radius: 4px;
+    margin: 10px 0 12px 0;
+  }
+  .band > div { padding: 6px 10px; border-right: 1px solid var(--borde); }
+  .band > div:last-child { border-right: none; }
+  .band .lbl { font-size: 9px; color: var(--tenue); text-transform: uppercase; letter-spacing: .5px; }
+  .band .val { font-size: 12px; font-weight: 700; margin-top: 2px; }
+
+  /* ───────── DATOS ───────── */
+  .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+
+  .section-title {
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 1px;
+    text-transform: uppercase;
+    color: var(--primario);
+    border-bottom: 1px solid var(--primario);
+    padding-bottom: 3px;
+    margin: 14px 0 6px 0;
+  }
+  .two-col .section-title { margin-top: 0; }
+
+  .info-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    border-bottom: 1px dotted var(--borde);
+    padding: 3px 0;
+  }
+  .info-row .label { color: var(--tenue); }
+  .info-row .value { font-weight: 600; text-align: right; }
+
+  /* ───────── KPIs ───────── */
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .kpi {
+    border: 1px solid var(--borde);
+    border-top: 3px solid var(--primario-claro);
+    border-radius: 4px;
+    padding: 7px 9px;
+  }
+  .kpi.destacado { border-top-color: var(--primario); background: var(--tinte); }
+  .kpi .lbl { font-size: 9px; color: var(--tenue); text-transform: uppercase; letter-spacing: .5px; }
+  .kpi .val { font-size: 14px; font-weight: 700; margin-top: 3px; }
+  .kpi .sub { font-size: 9px; color: var(--tenue); margin-top: 2px; }
+
+  .estatus {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .estatus.vigente   { background: #E8F5E9; color: var(--ok); }
+  .estatus.atraso    { background: #FDECEA; color: var(--error); }
+  .estatus.liquidado { background: var(--tinte); color: var(--primario); }
+
+  /* Barra de avance */
+  .avance { margin-top: 10px; }
+  .avance-head { display: flex; justify-content: space-between; font-size: 10px; color: var(--tenue); margin-bottom: 3px; }
+  .avance-bar { height: 8px; background: #E3E8EF; border-radius: 4px; overflow: hidden; }
+  .avance-bar > span { display: block; height: 100%; background: var(--primario); }
+
+  /* ───────── TABLAS ───────── */
+  table { width: 100%; border-collapse: collapse; }
+  thead { display: table-header-group; }
+  tr { page-break-inside: avoid; }
+
+  th, td { padding: 5px 7px; border-bottom: 1px solid var(--borde); }
+  th {
+    background: var(--primario);
+    color: #fff;
+    font-weight: 600;
+    font-size: 10px;
+    text-align: center;
+  }
+  th:first-child { text-align: left; }
+  tbody tr:nth-child(even) td { background: #F8FAFC; }
+
+  td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  td.center { text-align: center; white-space: nowrap; }
+  td.saldo { font-weight: 700; }
+
+  tr.total td {
+    font-weight: 700;
+    background: var(--tinte) !important;
+    border-top: 2px solid var(--primario);
+    border-bottom: none;
+  }
+
+  /* Estatus por aviso (clases para las filas de {{detalle_avisos}}) */
+  .st { display: inline-block; padding: 1px 6px; border-radius: 8px; font-size: 9px; font-weight: 700; }
+  .st-pagado   { background: #E8F5E9; color: var(--ok); }
+  .st-parcial  { background: #FFF4E0; color: var(--alerta); }
+  .st-vencido  { background: #FDECEA; color: var(--error); }
+  .st-porvencer{ background: var(--tinte); color: var(--primario); }
+
+  .nota { font-size: 9px; color: var(--tenue); margin-top: 5px; line-height: 1.4; }
+
+  /* ───────── AVISOS LEGALES ───────── */
+  .legal {
+    margin-top: 14px;
+    border: 1px solid var(--borde);
+    border-radius: 4px;
+    padding: 8px 10px;
+    font-size: 9px;
+    color: var(--tenue);
+    line-height: 1.5;
+  }
+  .legal strong { color: var(--texto); }
+
+  /* ───────── FOOTER ───────── */
+  .footer { font-size: 9px; color: var(--tenue); margin-top: 14px; }
+  .footer-line { height: 1px; background: var(--borde); margin-bottom: 6px; }
+  .footer-content { display: flex; justify-content: space-between; }
+</style>
+</head>
+
+<body>
+<div class="page">
+
+  <div>
+    <!-- HEADER -->
+    <div class="header">
+      <div class="brand">
+        <img class="logo" src="/src/assets/7b6cb23c00b7817818c638af3eae0a416e1e9f57.png"/>
+        <div>
+          <div class="brand-name">{{empresa_nombre}}</div>
+          <small>{{empresa_razon_social}}</small>
+        </div>
+      </div>
+      <div class="doc-title">
+        <h1>ESTADO DE CUENTA</h1>
+        <div>Crédito Simple · {{producto_nombre}}</div>
+      </div>
+    </div>
+
+    <!-- BANDA DE FECHAS -->
+    <div class="band">
+      <div><div class="lbl">Fecha del estado de cuenta</div><div class="val">{{fecha_estado_cuenta}}</div></div>
+      <div><div class="lbl">Periodo</div><div class="val">{{periodo_inicio}} – {{periodo_fin}}</div></div>
+      <div><div class="lbl">Fecha de último pago</div><div class="val">{{fecha_ultimo_pago}}</div></div>
+      <div><div class="lbl">No. de crédito</div><div class="val">{{folio_credito}}</div></div>
+    </div>
+
+    <!-- DATOS DEL ACREDITADO / DEL CRÉDITO -->
+    <div class="two-col">
+      <div>
+        <div class="section-title">Datos del acreditado</div>
+        <div class="info-row"><span class="label">Nombre / Razón social</span><span class="value">{{cliente_nombre}}</span></div>
+        <div class="info-row"><span class="label">RFC</span><span class="value">{{cliente_rfc}}</span></div>
+        <div class="info-row"><span class="label">No. de cliente</span><span class="value">{{cliente_numero}}</span></div>
+        <div class="info-row"><span class="label">Domicilio</span><span class="value">{{cliente_domicilio}}</span></div>
+      </div>
+      <div>
+        <div class="section-title">Datos del crédito</div>
+        <div class="info-row"><span class="label">Fecha de disposición</span><span class="value">{{fecha_disposicion}}</span></div>
+        <div class="info-row"><span class="label">Fecha de vencimiento</span><span class="value">{{fecha_vencimiento}}</span></div>
+        <div class="info-row"><span class="label">Plazo / Periodicidad</span><span class="value">{{plazo}} · {{periodicidad}}</span></div>
+        <div class="info-row"><span class="label">Tasa ordinaria / moratoria</span><span class="value">{{tasa_interes}}% / {{tasa_moratoria}}% anual</span></div>
+      </div>
+    </div>
+
+    <!-- KPIs -->
+    <div class="kpis">
+      <div class="kpi destacado">
+        <div class="lbl">Saldo total al corte</div>
+        <div class="val">{{credito_saldo}}</div>
+        <div class="sub">de {{credito_total}}</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Total pagado</div>
+        <div class="val">{{credito_pagado}}</div>
+        <div class="sub">{{avisos_pagados}} de {{avisos_totales}} avisos cubiertos</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Próximo vencimiento</div>
+        <div class="val">{{proximo_monto}}</div>
+        <div class="sub">{{proximo_fecha}}</div>
+      </div>
+      <div class="kpi">
+        <div class="lbl">Estatus del crédito</div>
+        <div class="val"><span class="estatus {{estatus_credito_clase}}">{{estatus_credito}}</span></div>
+        <div class="sub">Días de atraso: {{dias_atraso}}</div>
+      </div>
+    </div>
+
+    <div class="avance">
+      <div class="avance-head"><span>Avance de pago del crédito</span><span>{{porcentaje_pagado}}%</span></div>
+      <div class="avance-bar"><span style="width: {{porcentaje_pagado}}%;"></span></div>
+    </div>
+
+    <!-- RESUMEN POR CONCEPTO -->
+    <div class="section-title">Resumen por concepto</div>
+    <table>
+      <thead>
+        <tr>
+          <th>Concepto</th>
+          <th>Monto total</th>
+          <th>Monto pagado</th>
+          <th>Saldo</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>Capital</td>
+          <td class="num">{{capital_total}}</td>
+          <td class="num">{{capital_pagado}}</td>
+          <td class="num saldo">{{capital_saldo}}</td>
+        </tr>
+        <tr>
+          <td>Interés e IVA</td>
+          <td class="num">{{interes_iva_total}}</td>
+          <td class="num">{{interes_iva_pagado}}</td>
+          <td class="num saldo">{{interes_iva_saldo}}</td>
+        </tr>
+        <tr>
+          <td>Intereses moratorios</td>
+          <td class="num">{{moratorios_total}}</td>
+          <td class="num">{{moratorios_pagado}}</td>
+          <td class="num saldo">{{moratorios_saldo}}</td>
+        </tr>
+        <tr>
+          <td>Otros cargos (seguro, comisiones)</td>
+          <td class="num">{{otros_total}}</td>
+          <td class="num">{{otros_pagado}}</td>
+          <td class="num saldo">{{otros_saldo}}</td>
+        </tr>
+        <tr class="total">
+          <td>Total del crédito</td>
+          <td class="num">{{credito_total}}</td>
+          <td class="num">{{credito_pagado}}</td>
+          <td class="num">{{credito_saldo}}</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="nota">Saldo = Monto total − Monto pagado, por concepto. Montos expresados en {{moneda}}.</div>
+
+    <!-- DETALLE DE AVISOS DE VENCIMIENTO -->
+    <div class="section-title">Detalle de avisos de vencimiento</div>
+    <table>
+      <thead>
+        <tr>
+          <th>No.</th>
+          <th>Fecha de vencimiento</th>
+          <th>Fecha de último pago</th>
+          <th>Monto por pagar</th>
+          <th>Monto pagado</th>
+          <th>Saldo</th>
+          <th>Estatus</th>
+        </tr>
+      </thead>
+      <tbody>
+        <!--
+          {{detalle_avisos}} se sustituye por una fila por aviso de vencimiento, por ejemplo:
+          <tr>
+            <td class="center">1</td>
+            <td class="center">15/01/2026</td>
+            <td class="center">14/01/2026</td>
+            <td class="num">$45,833.33</td>
+            <td class="num">$45,833.33</td>
+            <td class="num saldo">$0.00</td>
+            <td class="center"><span class="st st-pagado">Pagado</span></td>
+          </tr>
+          Estatus disponibles: st-pagado (Pagado), st-parcial (Parcial),
+          st-vencido (Vencido), st-porvencer (Por vencer).
+          Sin pagos registrados: fecha de último pago = "—".
+        -->
+        {{detalle_avisos}}
+        <tr class="total">
+          <td colspan="3">Totales</td>
+          <td class="num">{{avisos_total_por_pagar}}</td>
+          <td class="num">{{avisos_total_pagado}}</td>
+          <td class="num">{{avisos_total_saldo}}</td>
+          <td></td>
+        </tr>
+      </tbody>
+    </table>
+
+    <!-- AVISOS LEGALES -->
+    <div class="legal">
+      <strong>Aclaraciones:</strong> Usted cuenta con 90 días naturales a partir de la fecha de corte para
+      presentar cualquier aclaración o inconformidad sobre este estado de cuenta ante la Unidad Especializada
+      de Atención a Usuarios (UNE): {{une_telefono}} · {{une_correo}}.
+      Los intereses moratorios se calculan sobre el saldo vencido a la tasa pactada en el contrato.
+      Este documento es informativo y no constituye un comprobante fiscal.
+    </div>
+  </div>
+
+  <!-- FOOTER -->
+  <div class="footer">
+    <div class="footer-line"></div>
+    <div class="footer-content">
+      <span>{{empresa_nombre}} · {{empresa_domicilio}}</span>
+      <span>Estado de cuenta · Generado el {{fecha_generacion}}</span>
+    </div>
+  </div>
+
+</div>
+</body>
+</html>
