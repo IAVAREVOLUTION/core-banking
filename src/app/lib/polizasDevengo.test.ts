@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 import seedSql from '../../../supabase/migrations/20261217000100_seed_eventos_contables_credito.sql?raw';
 import {
   agruparRenglones, CMP, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, fusionarMotorContable,
-  movimientosDevengo, movimientosOriginacion, movimientosPago, movimientosPagoE3, movimientosPrepago,
+  movimientosDevengo, movimientosOriginacion, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosPrepagoE3,
   movimientosRehabilitacion, movimientosTraspasoE3,
   payloadPoliza, PLANTILLA, plantillaMotorContable,
   type CatalogosContables, type Movimiento, type PartidaPoliza, type RenglonAuxiliar,
@@ -118,6 +118,23 @@ describe('EVT_CR_TRASP_E3', () => {
     expect(s[CTA.DEUDORES_IVA_E3]).toBe(640);
     expect(s[CTA.COMISION_ANTICIPADA_E1]).toBe(1_200);
     expect(s[CTA.COMISION_ANTICIPADA_E3]).toBe(-1_200);
+  });
+});
+
+describe('EVT_CR_PREPAGO_E3', () => {
+  it('liquida Etapa 3, reconoce cuentas de orden al cobrarse y acelera la comisión congelada', () => {
+    const p = polizaDe(movimientosPrepagoE3({ capital: 40_000, interesBalance: 1_000, interesOrden: 600, ivaBalance: 160, ivaOrden: 96, aceleracion: 700 }));
+    expect(p.ok).toBe(true);
+    const s = saldos(p.partidas);
+    expect(s[CTA.BANCOS]).toBe(41_856);
+    expect(s[CTA.CARTERA_E3]).toBe(-40_000);
+    expect(s[CTA.INT_DEV_E3]).toBe(-1_000);
+    expect(s[CTA.DEUDORES_IVA_E3]).toBe(-160);
+    expect(s[CTA.INGRESO_INTERESES]).toBe(-600);
+    expect(s[CTA.IVA_TRASLADADO_COBRADO]).toBe(-256);
+    expect(s[CTA.COMISION_ANTICIPADA_E3]).toBe(700);
+    expect(s[CTA.INGRESO_ACELERACION]).toBe(-700);
+    expect(s[CTA.CO_CONTRACUENTA_E3]).toBe(696);
   });
 });
 

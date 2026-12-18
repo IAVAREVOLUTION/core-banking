@@ -14,6 +14,7 @@ import {
   CUENTA_IVA_POR_TRASLADAR, CUENTAS_IVA, fechaLarga, moneda, ordenarPartidas, partesDescripcion,
   progresoPagoSostenido, semaforo, sumasIguales, textoCriterioE3,
   type ConciliacionVista, type ExigiblesVista, type ObservacionVista, type PolizaVista,
+  type ReinicioVista, type RehabilitacionVista,
 } from '@/app/lib/cierreDiarioVista';
 
 const API = `https://${projectId}.supabase.co/functions/v1/devengo-normativo`;
@@ -47,6 +48,8 @@ interface Estado {
   conciliacion: ConciliacionVista | null;
   historial: { id: string; fecha_operativa: string; estatus: string; creditos_procesados: number; traspasos_e3: number }[];
   observacion: ObservacionVista[];
+  rehabilitaciones: RehabilitacionVista[];
+  reinicios: ReinicioVista[];
   creditos_activos: number;
   renglones_sin_poliza: number;
 }
@@ -55,6 +58,9 @@ const EVENTO_NOMBRE: Record<string, string> = {
   EVT_CR_DEV_EOD: 'Devengo diario (balance)',
   EVT_CR_EXIGIBLE: 'Cuotas a cartera vigente exigible',
   EVT_CR_TRASP_E3: 'Traspaso a Etapa 3',
+  EVT_CR_REHAB_E1: 'Rehabilitación a Etapa 1',
+  EVT_CR_PAGO_E3: 'Cobro en Etapa 3',
+  EVT_CR_PREPAGO_E3: 'Liquidación en Etapa 3',
   EVT_CR_DEV_E3_ORD: 'Devengo Etapa 3 (cuentas de orden)',
 };
 
@@ -264,7 +270,8 @@ export function CierreDiarioModule() {
 
       {/* ── Paneles ──────────────────────────────────────────────────── */}
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
-        <div className="xl:col-span-2"><PanelOperativo cierre={cierre} observacion={estado?.observacion ?? []} /></div>
+        <div className="xl:col-span-2"><PanelOperativo cierre={cierre} observacion={estado?.observacion ?? []}
+          rehabilitaciones={estado?.rehabilitaciones ?? []} reinicios={estado?.reinicios ?? []} /></div>
         <div className="xl:col-span-3"><PanelContable polizas={estado?.polizas ?? []} fecha={cierre?.fecha_operativa ?? null} /></div>
       </div>
 
@@ -381,7 +388,10 @@ function TituloSeccion({ children }: { children: ReactNode }) {
 
 const MAX_FILAS = 6;
 
-function PanelOperativo({ cierre, observacion }: { cierre: Cierre | null; observacion: ObservacionVista[] }) {
+function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
+  cierre: Cierre | null; observacion: ObservacionVista[];
+  rehabilitaciones: RehabilitacionVista[]; reinicios: ReinicioVista[];
+}) {
   const exig = cierre?.exigibles ?? null;
   const alertas = cierre?.alertas_e3 ?? [];
   return (
@@ -495,6 +505,31 @@ function PanelOperativo({ cierre, observacion }: { cierre: Cierre | null; observ
             </ul>
           ) : (
             <div className="text-xs text-gray-400">Ningún crédito en observación.</div>
+          )}
+          {reinicios.length > 0 && (
+            <div className="mt-1.5 rounded border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs text-amber-800">
+              <strong>{reinicios.length} {reinicios.length === 1 ? 'crédito perdió' : 'créditos perdieron'} su avance</strong> en este
+              cierre por atraso:{' '}
+              {reinicios.slice(0, MAX_FILAS).map(r => `${r.no_cuenta || r.credito_id.slice(0, 8)}${r.numero_cuota ? ` (cuota ${r.numero_cuota})` : ''}`).join(', ')}
+              {reinicios.length > MAX_FILAS ? ` y ${reinicios.length - MAX_FILAS} más` : ''}. Regresan a Vencida con el contador en 0.
+            </div>
+          )}
+        </div>
+
+        {/* Rehabilitaciones (en línea, al completar el pago sostenido) */}
+        <div>
+          <TituloSeccion>Rehabilitados a Etapa 1 recientemente</TituloSeccion>
+          {rehabilitaciones.length ? (
+            <ul className="space-y-1">
+              {rehabilitaciones.slice(0, MAX_FILAS).map(r => (
+                <li key={`${r.credito_id}-${r.fecha}`} className="flex items-center justify-between rounded border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs">
+                  <span className="font-medium text-emerald-900">{r.no_cuenta || r.credito_id.slice(0, 8)}</span>
+                  <span className="text-emerald-800">Etapa 3 → 1 · <span className="font-mono">{r.fecha}</span></span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="text-xs text-gray-400">Sin rehabilitaciones.</div>
           )}
         </div>
       </div>

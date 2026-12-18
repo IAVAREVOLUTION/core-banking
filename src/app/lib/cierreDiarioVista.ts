@@ -88,6 +88,9 @@ export interface ObservacionVista {
   contador: number; requeridos: number | null;
 }
 
+export interface RehabilitacionVista { credito_id: string; no_cuenta: string | null; fecha: string }
+export interface ReinicioVista { credito_id: string; no_cuenta: string | null; numero_cuota: number | null }
+
 /** Avance del pago sostenido: "2 / 3 pagos", porcentaje para la barra (0–100) y cuántos faltan. */
 export function progresoPagoSostenido(contador: number, requeridos: number | null): { texto: string; porcentaje: number; faltan: number | null } {
   const c = Math.max(0, Number(contador) || 0);

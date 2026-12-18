@@ -17,7 +17,7 @@
  *   POST /cierre-diario                    EVT_CR_DEV_EOD / EVT_CR_DEV_E3_ORD, EVT_CR_EXIGIBLE, EVT_CR_TRASP_E3 (batch)
  *   POST /pago-ordinario                   EVT_CR_PAGO_ORD, o EVT_CR_PAGO_E3 en Etapa 3 (en línea);
  *                                          EVT_CR_REHAB_E1 al completar el pago sostenido
- *   POST /prepago                          EVT_CR_PREPAGO (en línea)
+ *   POST /prepago                          EVT_CR_PREPAGO, o EVT_CR_PREPAGO_E3 en Etapa 3 (en línea)
  *   POST /polizas/contabilizar             reintenta los renglones del auxiliar sin póliza
  *   POST /motor-contable/aplicar-plantilla escribe la plantilla en el Motor Contable de un producto
  *   GET  /plan/:id                         parámetros, plan, bolsas y acumulados
@@ -46,7 +46,7 @@ import {
 } from "../_shared/devengoNormativo.ts";
 import {
   agruparRenglones, construirPoliza, fusionarMotorContable, movimientosDevengo, movimientosOriginacion,
-  movimientosExigible, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosRehabilitacion, movimientosTraspasoE3,
+  movimientosExigible, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosPrepagoE3, movimientosRehabilitacion, movimientosTraspasoE3,
   payloadPoliza, plantillaMotorContable,
   type Movimiento, type RenglonAuxiliar,
 } from "../_shared/polizasDevengo.ts";
@@ -889,7 +889,7 @@ app.post(`${P}/pago-ordinario`, async (c) => {
   }
 });
 
-// ─── POST /prepago — EVT_CR_PREPAGO ─────────────────────────────────────────
+// ─── POST /prepago — EVT_CR_PREPAGO / EVT_CR_PREPAGO_E3 ─────────────────────
 
 app.post(`${P}/prepago`, async (c) => {
   try {
@@ -903,24 +903,27 @@ app.post(`${P}/prepago`, async (c) => {
         SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid FOR UPDATE`;
       if (!param) throw falla("El crédito no está originado en el módulo de devengo.", 404);
       if (param.estatus !== "ACTIVO") throw falla(`El crédito ya está ${param.estatus}.`, 409);
-      if (Number(param.etapa) === 3) {
-        throw falla("El crédito está en Etapa 3: la liquidación requiere un evento de Etapa 3, que aún no está parametrizado.", 409);
-      }
       const ultima = param.ultima_fecha_devengo ? iso(param.ultima_fecha_devengo) : iso(param.fecha_desembolso);
       if (ultima < fecha) throw falla(`Ejecute el cierre diario hasta ${fecha} antes del prepago (último devengo: ${ultima}).`, 409);
+      const etapa = Number(param.etapa);
 
       const plan = await leerPlan(tx, creditoId, param);
+      // Incluye la comisión congelada durante Etapa 3.
       const aceleracion = aceleracionPorPrepago(plan, n(param.comision_amortizada_acum));
       const bolsa = await leerBolsaInteres(tx, creditoId, true);
       const capital = n(param.saldo_capital);
       const interes = n(param.interes_devengado_no_cobrado);
-      const iva = bolsa.devengadoNoCobrado;
+      // En Etapa 3 se liquida también lo devengado en cuentas de orden.
+      const interesOrden = etapa === 3 ? n(param.interes_cuentas_orden) : 0;
+      const iva = etapa === 3 ? r2(bolsa.devengadoNoCobrado + bolsa.cuentasOrden) : bolsa.devengadoNoCobrado;
       const cobro = aplicarCobroIva(bolsa, iva);
       await guardarBolsaInteres(tx, creditoId, cobro.bolsa);
       if (iva > 0) {
         await tx`
-          INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV" (credito_id, concepto, fecha, tipo, monto, de_devengado, referencia)
-          VALUES (${creditoId}::uuid, 'INTERES', ${fecha}::date, 'COBRO', ${iva}, ${iva}, 'PREPAGO')`;
+          INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV"
+            (credito_id, concepto, fecha, tipo, monto, de_devengado, de_cuentas_orden, referencia)
+          VALUES (${creditoId}::uuid, 'INTERES', ${fecha}::date, 'COBRO', ${iva},
+                  ${cobro.deDevengado}, ${cobro.deCuentasOrden}, 'PREPAGO')`;
       }
 
       await tx`
@@ -930,21 +933,37 @@ app.post(`${P}/prepago`, async (c) => {
       await tx`
         UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
         SET comision_amortizada_acum = comision_diferida_neta, saldo_capital = 0,
-            interes_devengado_no_cobrado = 0, capital_exigible = 0, interes_exigible = 0,
+            interes_devengado_no_cobrado = 0, interes_cuentas_orden = 0,
+            capital_exigible = 0, interes_exigible = 0,
             estatus = 'PREPAGADO', updated_at = now()
         WHERE credito_id = ${creditoId}::uuid`;
-      await registrarAuxiliar(tx, param, fecha, Number(param.etapa),
-        movimientosPrepago({
+      const movs = etapa === 3
+        ? movimientosPrepagoE3({
+          capital, interesBalance: interes, interesOrden, aceleracion,
+          ivaBalance: cobro.deDevengado, ivaOrden: cobro.deCuentasOrden,
+        })
+        : movimientosPrepago({
           capital, interes, ivaInteres: iva, aceleracion,
           capitalExigible: n(param.capital_exigible), interesExigible: n(param.interes_exigible),
-        }), b.referencia ?? "PREPAGO");
-      return { capital, interes, iva, aceleracion };
+        });
+      await registrarAuxiliar(tx, param, fecha, etapa, movs, b.referencia ?? "PREPAGO");
+
+      // Bitácora de cartera: la liquidación cierra el ciclo del crédito.
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA"
+          (credito_id, fecha_operativa, origen, evento, etapa_anterior, etapa_nueva,
+           sub_estatus_anterior, sub_estatus_nuevo, contador_pago_sostenido, detalle)
+        VALUES (${creditoId}::uuid, ${fecha}::date, 'PAGO', 'LIQUIDACION_TOTAL',
+                ${"ETAPA_" + etapa}, ${"ETAPA_" + etapa}, ${param.sub_estatus_cartera ?? null},
+                ${param.sub_estatus_cartera ?? null}, ${param.contador_pago_sostenido ?? null},
+                ${JSON.stringify({ capital, interes, interes_cuentas_orden: interesOrden, iva, aceleracion })})`;
+      return { etapa, capital, interes, interes_cuentas_orden: interesOrden, iva, aceleracion };
     });
 
     const contable = await contabilizarPendientes({ creditoId });
     return c.json({
       ok: !contable.errores.length, credito_id: creditoId, fecha,
-      total_a_cobrar: r2(res.capital + res.interes + res.iva),
+      total_a_cobrar: r2(res.capital + res.interes + res.interes_cuentas_orden + res.iva),
       ...res, contable,
     });
   } catch (e: any) {
@@ -1142,6 +1161,28 @@ async function creditosEnObservacion() {
   }));
 }
 
+/**
+ * Bitácora de cartera para el panel: rehabilitaciones recientes (en línea, al
+ * completar el pago sostenido) y reinicios por atraso del último cierre.
+ */
+async function actividadCartera(cierreId: string | null) {
+  const rehabilitaciones = await sql`
+    SELECT b.credito_id::text AS credito_id, b.fecha_operativa::text AS fecha, c.no_cuenta
+    FROM "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA" b
+    LEFT JOIN "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" c ON c.id = b.credito_id
+    WHERE b.evento = 'REHABILITACION'
+    ORDER BY b.created_at DESC LIMIT 10`;
+  const reinicios = cierreId
+    ? await sql`
+      SELECT b.credito_id::text AS credito_id, b.numero_cuota, c.no_cuenta
+      FROM "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA" b
+      LEFT JOIN "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" c ON c.id = b.credito_id
+      WHERE b.eod_cierre_id = ${cierreId}::uuid AND b.evento = 'PAGO_SOSTENIDO_REINICIADO'
+      ORDER BY b.id LIMIT 50`
+    : [];
+  return { rehabilitaciones, reinicios };
+}
+
 app.get(`${P}/eod/estado`, async (c) => {
   try {
     const fecha = await leerFechaOperativa(sql);
@@ -1168,6 +1209,7 @@ app.get(`${P}/eod/estado`, async (c) => {
       udi: udi ?? null,
       ultimo_cierre: ultimo ?? null,
       observacion: await creditosEnObservacion(),
+      ...(await actividadCartera(ultimo?.id ?? null)),
       polizas: ultimo ? await leerPolizas(ultimo.journal_ids ?? []) : [],
       conciliacion: await conciliarSaldos(sql),
       historial,

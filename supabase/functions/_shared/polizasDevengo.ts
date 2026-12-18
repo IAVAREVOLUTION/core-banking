@@ -80,6 +80,7 @@ export const EVT = {
   REHAB_E1: 'EVT_CR_REHAB_E1',
   PAGO_E3: 'EVT_CR_PAGO_E3',
   EXIGIBLE: 'EVT_CR_EXIGIBLE',
+  PREPAGO_E3: 'EVT_CR_PREPAGO_E3',
 } as const;
 export type CodigoEvento = typeof EVT[keyof typeof EVT];
 
@@ -95,6 +96,7 @@ export const EVENTOS: EventoSeed[] = [
   { codigo: EVT.REHAB_E1, evento: 'Rehabilitación de Etapa 3 a Etapa 1 (Pago Sostenido)', disparador: 'EN_LINEA' },
   { codigo: EVT.PAGO_E3, evento: 'Cobro de Crédito en Etapa 3', disparador: 'EN_LINEA' },
   { codigo: EVT.EXIGIBLE, evento: 'Traspaso de Cuota a Cartera Vigente Exigible', disparador: 'BATCH_EOD' },
+  { codigo: EVT.PREPAGO_E3, evento: 'Liquidación Total en Etapa 3', disparador: 'EN_LINEA' },
 ];
 
 // ─── Componentes ────────────────────────────────────────────────────────────
@@ -241,6 +243,17 @@ export const PLANTILLA: FilaPlantilla[] = [
   f(EVT.PAGO_E3, CMP.INT_CTA_ORDEN_CANCEL, CTA.CO_CONTRACUENTA_E3, CTA.CO_INTERESES_E3),
   f(EVT.PAGO_E3, CMP.IVA_CTA_ORDEN_COBRO, CTA.BANCOS, CTA.IVA_TRASLADADO_COBRADO),
   f(EVT.PAGO_E3, CMP.IVA_CTA_ORDEN_CANCEL, CTA.CO_CONTRACUENTA_E3, CTA.CO_IVA_E3),
+  // 8. Liquidación total en Etapa 3: como el cobro de Etapa 3 y, además, la
+  //    comisión congelada se reconoce completa en resultados.
+  f(EVT.PREPAGO_E3, CMP.CAPITAL_COBRO, CTA.BANCOS, CTA.CARTERA_E3),
+  f(EVT.PREPAGO_E3, CMP.ACELERACION_COMISION, CTA.COMISION_ANTICIPADA_E3, CTA.INGRESO_ACELERACION),
+  f(EVT.PREPAGO_E3, CMP.INT_COBRO, CTA.BANCOS, CTA.INT_DEV_E3),
+  f(EVT.PREPAGO_E3, CMP.IVA_INT_COBRO, CTA.BANCOS, CTA.DEUDORES_IVA_E3),
+  f(EVT.PREPAGO_E3, CMP.IVA_RECLASIF_COBRO, CTA.IVA_POR_TRASLADAR, CTA.IVA_TRASLADADO_COBRADO),
+  f(EVT.PREPAGO_E3, CMP.INT_CTA_ORDEN_COBRO, CTA.BANCOS, CTA.INGRESO_INTERESES),
+  f(EVT.PREPAGO_E3, CMP.INT_CTA_ORDEN_CANCEL, CTA.CO_CONTRACUENTA_E3, CTA.CO_INTERESES_E3),
+  f(EVT.PREPAGO_E3, CMP.IVA_CTA_ORDEN_COBRO, CTA.BANCOS, CTA.IVA_TRASLADADO_COBRADO),
+  f(EVT.PREPAGO_E3, CMP.IVA_CTA_ORDEN_CANCEL, CTA.CO_CONTRACUENTA_E3, CTA.CO_IVA_E3),
 ];
 
 // ─── Plantilla → filas del Motor Contable del producto ─────────────────────
@@ -359,6 +372,27 @@ export function movimientosPrepago(x: { capital: number; interes: number; ivaInt
     [CMP.INT_EXIG_COBRO, interesExig],
     [CMP.IVA_INT_COBRO, x.ivaInteres],
     [CMP.IVA_RECLASIF_COBRO, x.ivaInteres],
+  ]);
+}
+
+/**
+ * EVT_CR_PREPAGO_E3: liquidación total de un crédito en Etapa 3. Liquida lo que
+ * está en balance (cuentas de Etapa 3), reconoce lo de cuentas de orden al
+ * cobrarse y acelera la comisión congelada.
+ */
+export function movimientosPrepagoE3(x: {
+  capital: number; interesBalance: number; interesOrden: number; ivaBalance: number; ivaOrden: number; aceleracion: number;
+}): Movimiento[] {
+  return movs(EVT.PREPAGO_E3, [
+    [CMP.CAPITAL_COBRO, x.capital],
+    [CMP.ACELERACION_COMISION, x.aceleracion],
+    [CMP.INT_COBRO, x.interesBalance],
+    [CMP.IVA_INT_COBRO, x.ivaBalance],
+    [CMP.IVA_RECLASIF_COBRO, x.ivaBalance],
+    [CMP.INT_CTA_ORDEN_COBRO, x.interesOrden],
+    [CMP.INT_CTA_ORDEN_CANCEL, x.interesOrden],
+    [CMP.IVA_CTA_ORDEN_COBRO, x.ivaOrden],
+    [CMP.IVA_CTA_ORDEN_CANCEL, x.ivaOrden],
   ]);
 }
 

@@ -7,11 +7,11 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
-  aplicarCobroIva, bolsaVacia, construirPlanEfectivo, devengoRango, diasEntre, ivaComisionApertura, r2, repartirCobroInteres, sumarDias,
+  aceleracionPorPrepago, aplicarCobroIva, bolsaVacia, construirPlanEfectivo, devengoRango, diasEntre, ivaComisionApertura, r2, repartirCobroInteres, sumarDias,
   type BolsaIva, type DatosCredito, type FilaCalendario,
 } from '../../../supabase/functions/_shared/devengoNormativo';
 import {
-  agruparRenglones, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, movimientosDevengo, movimientosExigible, movimientosOriginacion, movimientosPago,
+  agruparRenglones, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, movimientosDevengo, movimientosExigible, movimientosOriginacion, movimientosPago, movimientosPrepagoE3,
   movimientosPagoE3, movimientosRehabilitacion, movimientosTraspasoE3, payloadPoliza, plantillaMotorContable,
   type Movimiento, type RenglonAuxiliar,
 } from '../../../supabase/functions/_shared/polizasDevengo';
@@ -138,6 +138,18 @@ function credito(pc: ParametrosCarteraProducto) {
       }
       estado = t.estado; c.etapa = etapa; c.ultima = fecha;
       eventos.push(...t.eventos.map(e => ({ fecha, e })));
+      return contabilizar();
+    },
+    /** /prepago en Etapa 3: liquida balance, cuentas de orden y la comisión congelada. */
+    prepagarE3(fecha: string) {
+      expect(c.etapa).toBe(3);
+      const aceleracion = aceleracionPorPrepago(plan, c.amortAcum);
+      const cobro = aplicarCobroIva(c.bolsa, r2(c.bolsa.devengadoNoCobrado + c.bolsa.cuentasOrden));
+      aux(fecha, 3, movimientosPrepagoE3({
+        capital: c.saldoCapital, interesBalance: c.interesDev, interesOrden: c.interesOrden, aceleracion,
+        ivaBalance: cobro.deDevengado, ivaOrden: cobro.deCuentasOrden,
+      }));
+      c.bolsa = cobro.bolsa; c.saldoCapital = 0; c.interesDev = 0; c.interesOrden = 0; c.amortAcum = c.diferida;
       return contabilizar();
     },
     /** /pago-ordinario: liquida al 100 % las cuotas indicadas (o `fraccion` de la primera). */
@@ -284,6 +296,23 @@ describe('ciclo de cartera de punta a punta (EOD + pagos + pólizas)', () => {
     expect(r.conciliacion.cuadra).toBe(true);
     expect(cr.estado.cuotas[0].estatus_cuota).toBe('PAGADA');
     expect(cr.estado.sub_estatus_cartera).toBe('NORMAL');
+  });
+});
+
+describe('EVT_CR_PREPAGO_E3', () => {
+  it('liquidar en Etapa 3 deja en cero cartera, intereses, IVA, comisión y cuentas de orden', () => {
+    const cr = credito(normalizarParametrosCartera({ criterio_traspaso_etapa3: 'CUOTAS_VENCIDAS', umbral_cuotas_etapa3: 2 }));
+    correr(cr, '2026-01-14', '2026-04-02');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_3');
+    expect(cr.c.interesOrden).toBeGreaterThan(0);
+    const conc = cr.prepagarE3('2026-04-02');
+    expect(conc.cuadra).toBe(true);
+    for (const cta of [CTA.CARTERA_E1, CTA.CARTERA_EXIGIBLE_E1, CTA.CARTERA_E3, CTA.INT_DEV_E1, CTA.INT_DEV_E3,
+      CTA.DEUDORES_IVA_E1, CTA.DEUDORES_IVA_E3, CTA.IVA_POR_TRASLADAR, CTA.COMISION_ANTICIPADA_E1, CTA.COMISION_ANTICIPADA_E3,
+      CTA.CO_INTERESES_E3, CTA.CO_IVA_E3, CTA.CO_CONTRACUENTA_E3]) {
+      expect(cr.saldoGl(cta), cta).toBe(0);
+    }
+    expect(cr.polizas).toContain(`2026-04-02 ${EVT.PREPAGO_E3}`);
   });
 });
 

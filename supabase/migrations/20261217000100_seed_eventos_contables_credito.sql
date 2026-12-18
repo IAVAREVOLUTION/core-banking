@@ -48,6 +48,13 @@ WHERE NOT EXISTS (
   WHERE upper(c."cuenta_gl") = upper(v.cuenta_gl)
 );
 
+-- La 1301-01 se llamaba "Cartera de Crédito Vigente Etapa 1"; con EVT_CR_EXIGIBLE
+-- es sólo la parte por vencer. Se renombra únicamente si conserva el nombre
+-- anterior (no pisa un nombre institucional ya ajustado).
+UPDATE "EFINANCIANET_DB"."J_CATALOGO_CATALOGOS_CONTABLES"
+SET "nombre" = 'Cartera de Crédito Vigente por Vencer Etapa 1'
+WHERE upper("cuenta_gl") = '1301-01' AND "nombre" = 'Cartera de Crédito Vigente Etapa 1';
+
 -- ─── 2. Eventos contables ───────────────────────────────────────────────────
 -- prompt_ia documenta el disparador y la regla; el generador no lo necesita.
 INSERT INTO "EFINANCIANET_DB"."J_CATALOGO_EVENTOS_CONTABLES" ("codigo", "evento", "prompt_ia")
@@ -70,7 +77,9 @@ FROM (VALUES
   ('EVT_CR_PAGO_E3', 'Cobro de Crédito en Etapa 3',
    'EN LÍNEA al aplicar un pago en Etapa 3. Cargo Bancos; abonos Cartera E3 (capital), Intereses Devengados E3 y Deudores por IVA E3 (lo que estaba en balance al traspaso). Lo devengado en cuentas de orden se reconoce al cobrarse: abono Ingresos por Intereses e IVA Trasladado Cobrado, y se cancela de cuentas de orden.'),
   ('EVT_CR_EXIGIBLE', 'Traspaso de Cuota a Cartera Vigente Exigible',
-   'BATCH cierre diario, Etapas 1 y 2, cuando la cuota vence y pasan los días de gracia del producto (dias_gracia_exigible) sin pagarse. Sólo la cuota: cargo Cartera Vigente Exigible E1 (capital + interés devengado de la cuota); abonos Cartera Vigente por Vencer E1 (capital) e Intereses Devengados E1 (interés). El capital por vencer del crédito no se mueve.')
+   'BATCH cierre diario, Etapas 1 y 2, cuando la cuota vence y pasan los días de gracia del producto (dias_gracia_exigible) sin pagarse. Sólo la cuota: cargo Cartera Vigente Exigible E1 (capital + interés devengado de la cuota); abonos Cartera Vigente por Vencer E1 (capital) e Intereses Devengados E1 (interés). El capital por vencer del crédito no se mueve.'),
+  ('EVT_CR_PREPAGO_E3', 'Liquidación Total en Etapa 3',
+   'EN LÍNEA. Cargo Bancos; abonos Cartera E3 (capital), Intereses Devengados E3 y Deudores por IVA E3 (lo que estaba en balance). Lo devengado en cuentas de orden se reconoce al cobrarse (Ingresos por Intereses, IVA Trasladado Cobrado) y se cancela de orden. La comisión congelada se reconoce completa: cargo Comisiones Cobradas por Anticipado E3, abono Ingresos por Intereses - Aceleración.')
 ) AS v(codigo, evento, prompt_ia)
 WHERE NOT EXISTS (
   SELECT 1 FROM "EFINANCIANET_DB"."J_CATALOGO_EVENTOS_CONTABLES" e
