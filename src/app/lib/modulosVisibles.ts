@@ -43,6 +43,7 @@ export const CATALOGO_MODULOS: ModuloSistema[] = [
   { id: 'cartera-ahorro', label: 'Cartera ahorro' },
   { id: 'ejec-reportes', label: 'Ejec. Reportes Regulatorios' },
   { id: 'polizas-contables', label: 'Pólizas Contables' },
+  { id: 'cierre-diario', label: 'Cierre Diario (EOD)' },
   { id: 'gestion-riesgos', label: 'Gestión de Riesgos' },
   { id: 'une', label: 'UNE — Quejas y Reclamaciones' },
 ];
@@ -61,8 +62,8 @@ export const GRUPOS_MODULOS: { id: string; titulo: string; descripcion: string; 
     modulos: ['cobranza', 'casos-cobranza', 'avisos-vencimiento', 'pagos-referenciados'] },
   { id: 'cumplimiento', titulo: 'Cumplimiento y Riesgos', descripcion: 'PLD, riesgos, reportes y UNE',
     modulos: ['pld', 'gestion-riesgos', 'ejec-reportes', 'une'] },
-  { id: 'contabilidad', titulo: 'Contabilidad', descripcion: 'Pólizas contables',
-    modulos: ['polizas-contables'] },
+  { id: 'contabilidad', titulo: 'Contabilidad', descripcion: 'Pólizas contables y cierre diario',
+    modulos: ['polizas-contables', 'cierre-diario'] },
   { id: 'configuracion', titulo: 'Configuración', descripcion: 'Parámetros, productos y bienes',
     modulos: ['configuracion', 'productos', 'garantias'] },
 ];

@@ -73,6 +73,7 @@ const AportacionesModule = perezoso(() => import('./components/cartera/Aportacio
 const CobranzaModule = perezoso(() => import('./components/cartera/CobranzaModule'), 'CobranzaModule');
 const CotizacionesModule = perezoso(() => import('./components/cotizaciones/CotizacionesModule'), 'CotizacionesModule');
 const PolizasContablesModule = perezoso(() => import('./components/polizas-contables/PolizasContablesModule'), 'PolizasContablesModule');
+const CierreDiarioModule = perezoso(() => import('./components/cierre-diario/CierreDiarioModule'), 'CierreDiarioModule');
 const GestionRiesgosModule = perezoso(() => import('./components/gestion-riesgos/GestionRiesgosModule'), 'GestionRiesgosModule');
 const UNEHome = perezoso(() => import('./components/une/UNEHome'), 'UNEHome');
 
@@ -105,12 +106,13 @@ const PRECARGA_MODULOS: Partial<Record<string, Array<{ precargar: () => void }>>
   'cartera-ahorro': [AportacionesModule],
   'ejec-reportes': [EjecReportesModule],
   'polizas-contables': [PolizasContablesModule],
+  'cierre-diario': [CierreDiarioModule],
   'gestion-riesgos': [GestionRiesgosModule],
   'une': [UNEHome],
 };
 
 type View = 'list' | 'form' | 'direccion';
-type Module = 'dashboard' | 'configuracion' | 'productos' | 'garantias' | 'prospectos' | 'clientes' | 'oportunidades' | 'cotizaciones' | 'cuentas-ahorro' | 'solicitudes-creditos' | 'solicitudes-activacion' | 'originacion' | 'creditos' | 'inversiones' | 'cartera-credito' | 'cartera-credito-individual' | 'cartera-arrendamiento' | 'cartera-inversion' | 'cartera-ahorro' | 'avisos-vencimiento' | 'pld' | 'pagos-referenciados' | 'casos-cobranza' | 'cobranza' | 'ejec-reportes' | 'polizas-contables' | 'gestion-riesgos' | 'banca-2o-piso' | 'une';
+type Module = 'dashboard' | 'configuracion' | 'productos' | 'garantias' | 'prospectos' | 'clientes' | 'oportunidades' | 'cotizaciones' | 'cuentas-ahorro' | 'solicitudes-creditos' | 'solicitudes-activacion' | 'originacion' | 'creditos' | 'inversiones' | 'cartera-credito' | 'cartera-credito-individual' | 'cartera-arrendamiento' | 'cartera-inversion' | 'cartera-ahorro' | 'avisos-vencimiento' | 'pld' | 'pagos-referenciados' | 'casos-cobranza' | 'cobranza' | 'ejec-reportes' | 'polizas-contables' | 'cierre-diario' | 'gestion-riesgos' | 'banca-2o-piso' | 'une';
 type ClienteView = 'dashboard' | 'list' | 'form' | 'direccion';
 type ProspectoView = 'dashboard' | 'list' | 'form';
 type SolicitudView = 'dashboard' | 'list' | 'form';
@@ -1520,6 +1522,8 @@ function App() {
           <EjecReportesModule />
         ) : moduloActivo === 'polizas-contables' ? (
           <PolizasContablesModule />
+        ) : moduloActivo === 'cierre-diario' ? (
+          <CierreDiarioModule />
         ) : moduloActivo === 'gestion-riesgos' ? (
           <GestionRiesgosModule />
         ) : moduloActivo === 'une' ? (

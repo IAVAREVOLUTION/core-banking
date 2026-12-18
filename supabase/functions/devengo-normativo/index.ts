@@ -1,0 +1,1432 @@
+/**
+ * devengo-normativo — Edge Function del devengo de intereses por Método de
+ * Interés Efectivo, control del IVA y su contabilización en el Motor Contable.
+ *
+ * Cálculo: _shared/devengoNormativo.ts · Eventos y pólizas: _shared/polizasDevengo.ts
+ *
+ * Función separada de make-server-7e2d13d9 a propósito: no comparte su arranque
+ * (bootstrap de RPCs) ni su riesgo de despliegue.
+ *
+ * Dos niveles contables:
+ *   Auxiliar  J_AUXILIAR_CONTABLE: renglón por crédito + fecha + evento + componente.
+ *   Mayor     J_GL_JOURNAL_ENCABEZADO/DETALLE: una póliza por
+ *             Fecha operativa + Producto + Moneda + Etapa + Evento.
+ *
+ * Rutas (prefijo /devengo-normativo):
+ *   POST /originar                         EVT_CR_ORIG (en línea)
+ *   POST /cierre-diario                    EVT_CR_DEV_EOD / EVT_CR_DEV_E3_ORD, EVT_CR_EXIGIBLE, EVT_CR_TRASP_E3 (batch)
+ *   POST /pago-ordinario                   EVT_CR_PAGO_ORD, o EVT_CR_PAGO_E3 en Etapa 3 (en línea);
+ *                                          EVT_CR_REHAB_E1 al completar el pago sostenido
+ *   POST /prepago                          EVT_CR_PREPAGO (en línea)
+ *   POST /polizas/contabilizar             reintenta los renglones del auxiliar sin póliza
+ *   POST /motor-contable/aplicar-plantilla escribe la plantilla en el Motor Contable de un producto
+ *   GET  /plan/:id                         parámetros, plan, bolsas y acumulados
+ *   POST /udis · POST /udis/mock           valores de UDI
+ *
+ * Simulador de Cierre Diario (EOD) — una sola transacción por cierre:
+ *   GET  /eod/estado                       fecha operativa, UDI, último cierre, pólizas y conciliación
+ *   POST /eod/fecha-operativa              inicializa o mueve la fecha operativa
+ *   POST /eod/ejecutar                     valida → devenga → exigibles → Etapa 3 → contabiliza → concilia → fecha + 1
+ *   POST /eod/revertir                     deshace el último cierre (operativo y contable)
+ *
+ * Ciclo de deterioro y rehabilitación (_shared/carteraEstado.ts): con tabla de
+ * amortización (J_CREDITO_AMORTIZACIONES, se llena al originar) la etapa la
+ * decide CarteraEstadoService con los parámetros del producto
+ * (J_PRODUCTOS.data.carteraNormativa). Créditos sin esa tabla (originados antes)
+ * siguen con la regla de días de mora de los avisos (J_FACTURAS).
+ */
+import { Hono } from "npm:hono";
+import { cors } from "npm:hono/cors";
+import postgres from "npm:postgres";
+import {
+  aceleracionPorPrepago, aplicarCobroIva, construirPlanEfectivo, crearBuscadorUdi, determinarEtapa,
+  devengoRango, diasEntre, ivaComisionApertura, r2, repartirCobroInteres, sumarDias, udiMock, TASA_IVA_GENERAL,
+  type BolsaIva, type ConvencionDias, type DatosCredito, type DevengoDia, type Etapa, type FilaCalendario,
+  type PlanEfectivo, type RegimenIvaInteres,
+} from "../_shared/devengoNormativo.ts";
+import {
+  agruparRenglones, construirPoliza, fusionarMotorContable, movimientosDevengo, movimientosOriginacion,
+  movimientosExigible, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosRehabilitacion, movimientosTraspasoE3,
+  payloadPoliza, plantillaMotorContable,
+  type Movimiento, type RenglonAuxiliar,
+} from "../_shared/polizasDevengo.ts";
+import {
+  conciliar, CUENTAS_CONCILIACION, folioEod, resumirCierre, type Conciliacion, type CuotaExigible, type ResultadoCredito,
+} from "../_shared/cierreDiario.ts";
+import {
+  CarteraEstadoService, etapaDeNumero, normalizarParametrosCartera, numeroDeEtapa, pendienteCuota,
+  type CuotaCartera, type EstadoCartera, type EventoCartera, type ParametrosCarteraProducto,
+  type ResultadoTransicion, type SubEstatusCartera,
+} from "../_shared/carteraEstado.ts";
+
+const P = "/devengo-normativo";
+
+const sql = postgres(Deno.env.get("SUPABASE_DB_URL")!, {
+  prepare: false, max: 1, idle_timeout: 10, connect_timeout: 15, max_lifetime: 60,
+});
+
+const app = new Hono();
+app.use("*", cors({
+  origin: "*",
+  allowHeaders: ["Content-Type", "Authorization", "apikey", "x-client-info"],
+  allowMethods: ["GET", "POST", "OPTIONS"],
+}));
+
+const n = (v: unknown) => Number(v ?? 0) || 0;
+const iso = (v: unknown) => (v instanceof Date ? v.toISOString() : String(v ?? "")).slice(0, 10);
+const esIso = (v: unknown) => /^\d{4}-\d{2}-\d{2}$/.test(String(v ?? ""));
+const hoy = () => new Date().toISOString().slice(0, 10);
+/** Montos que J_CALEN_PAGOS_AMORTIZA guarda como texto ("$1,234.50"). */
+const montoTexto = (v: unknown) => n(String(v ?? "").replace(/[$,\s]/g, ""));
+const falla = (mensaje: string, status: number) => Object.assign(new Error(mensaje), { status });
+
+const CONVENCIONES: ConvencionDias[] = ["ACT/360", "ACT/365", "30/360", "XIRR"];
+const REGIMEN_POR_CARTERA: Record<string, RegimenIvaInteres> = {
+  CONSUMO: "INTERES_REAL",       // persona física: IVA sobre interés real (LIVA 18-A)
+  COMERCIAL: "INTERES_NOMINAL",
+  VIVIENDA: "EXENTO",            // LIVA 15-I
+};
+
+const ERRORES_DOMINIO = ["DevengoError", "CarteraEstadoError"];
+const errorJson = (c: any, e: any) =>
+  c.json({ error: e?.message ?? String(e), ...(e?.detalle ?? {}) }, ERRORES_DOMINIO.includes(e?.name) ? 422 : (e?.status || 500));
+
+// ─── Lecturas ───────────────────────────────────────────────────────────────
+
+async function leerPlan(tx: any, creditoId: string, param: any): Promise<PlanEfectivo> {
+  const filas = await tx`
+    SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_PLAN_EFECTIVO"
+    WHERE credito_id = ${creditoId}::uuid ORDER BY numero_periodo`;
+  return {
+    tieAnual: n(param.tie_anual),
+    convencion: param.convencion_dias,
+    montoNetoDesembolsado: n(param.monto_neto_desembolsado),
+    comisionDiferidaNeta: n(param.comision_diferida_neta),
+    residualCostoAmortizado: filas.length ? n(filas[filas.length - 1].costo_amortizado_fin) : 0,
+    periodos: filas.map((f: any) => ({
+      numero: f.numero_periodo,
+      fechaInicio: iso(f.fecha_inicio),
+      fechaFin: iso(f.fecha_fin),
+      dias: f.dias,
+      saldoInsolutoInicio: n(f.saldo_insoluto_inicio),
+      costoAmortizadoInicio: n(f.costo_amortizado_inicio),
+      tiePeriodo: n(f.tie_periodo),
+      interesEfectivo: n(f.interes_efectivo),
+      interesNominal: n(f.interes_nominal),
+      amortizacionComision: n(f.amortizacion_comision),
+      capital: n(f.capital),
+      flujo: n(f.flujo),
+      costoAmortizadoFin: n(f.costo_amortizado_fin),
+    })),
+  };
+}
+
+async function leerBolsaInteres(tx: any, creditoId: string, bloquear = false): Promise<BolsaIva> {
+  const [b] = bloquear
+    ? await tx`SELECT * FROM "EFINANCIANET_DB"."J_BOLSA_IVA" WHERE credito_id = ${creditoId}::uuid AND concepto = 'INTERES' FOR UPDATE`
+    : await tx`SELECT * FROM "EFINANCIANET_DB"."J_BOLSA_IVA" WHERE credito_id = ${creditoId}::uuid AND concepto = 'INTERES'`;
+  if (!b) throw falla("El crédito no está originado en el módulo de devengo.", 404);
+  return { devengadoNoCobrado: n(b.iva_devengado_no_cobrado), trasladadoCobrado: n(b.iva_trasladado_cobrado), cuentasOrden: n(b.iva_cuentas_orden) };
+}
+
+async function guardarBolsaInteres(tx: any, creditoId: string, b: BolsaIva) {
+  await tx`
+    UPDATE "EFINANCIANET_DB"."J_BOLSA_IVA"
+    SET iva_devengado_no_cobrado = ${b.devengadoNoCobrado}, iva_trasladado_cobrado = ${b.trasladadoCobrado},
+        iva_cuentas_orden = ${b.cuentasOrden}, updated_at = now()
+    WHERE credito_id = ${creditoId}::uuid AND concepto = 'INTERES'`;
+}
+
+/**
+ * `data` de J_PRODUCTOS puede venir como objeto, como texto JSON (incluso
+ * codificado varias veces) o como objeto de llaves numéricas. Se lee UNA fila.
+ */
+function decodificarData(raw: unknown): Record<string, any> {
+  let x: any = raw;
+  if (x && typeof x === "object" && !Array.isArray(x) && "0" in x && "1" in x) x = Object.values(x).join("");
+  for (let i = 0; i < 10 && typeof x === "string"; i++) {
+    try { x = JSON.parse(x); } catch { break; }
+  }
+  return x && typeof x === "object" && !Array.isArray(x) ? x : {};
+}
+
+/** `db` es `sql` o la transacción en curso (con max:1, dentro de una transacción sólo sirve `tx`). */
+async function motorContableProducto(db: any, productoId: string, cache: Map<string, any[]>): Promise<any[]> {
+  if (cache.has(productoId)) return cache.get(productoId)!;
+  const [p] = await db`SELECT data FROM "EFINANCIANET_DB"."J_PRODUCTOS" WHERE id = ${productoId}::uuid`;
+  const motor = decodificarData(p?.data).motorContable;
+  const r = Array.isArray(motor) ? motor : [];
+  cache.set(productoId, r);
+  return r;
+}
+
+// ─── Estado de cartera (CarteraEstadoService) ───────────────────────────────
+
+/** Parámetros de cartera del producto (J_PRODUCTOS.data.carteraNormativa). Lee UNA fila por producto. */
+async function parametrosCartera(
+  db: any, productoId: string, cache: Map<string, ParametrosCarteraProducto>,
+): Promise<ParametrosCarteraProducto> {
+  if (cache.has(productoId)) return cache.get(productoId)!;
+  const [p] = await db`SELECT data FROM "EFINANCIANET_DB"."J_PRODUCTOS" WHERE id = ${productoId}::uuid`;
+  let r: ParametrosCarteraProducto;
+  try {
+    r = normalizarParametrosCartera(decodificarData(p?.data).carteraNormativa);
+  } catch (e: any) {
+    throw falla(`Producto ${productoId}: ${e?.message ?? e}. Corríjalo en el Taller de Productos.`, 422);
+  }
+  cache.set(productoId, r);
+  return r;
+}
+
+/** Estado de cartera del crédito; null si no tiene tabla de amortización (originado antes de este módulo). */
+async function leerEstadoCartera(db: any, param: any): Promise<EstadoCartera | null> {
+  const filas = await db`
+    SELECT numero, fecha_vencimiento::text AS fecha_vencimiento,
+           capital::float8 AS capital, interes::float8 AS interes, iva::float8 AS iva,
+           monto_pagado::float8 AS monto_pagado, estatus_cuota, dias_atraso_cuota,
+           contada_para_pago_sostenido, fecha_liquidacion::text AS fecha_liquidacion
+    FROM "EFINANCIANET_DB"."J_CREDITO_AMORTIZACIONES"
+    WHERE credito_id = ${String(param.credito_id)}::uuid ORDER BY numero`;
+  if (!filas.length) return null;
+  return {
+    etapa_riesgo: etapaDeNumero(Number(param.etapa)),
+    sub_estatus_cartera: (param.sub_estatus_cartera ?? "NORMAL") as SubEstatusCartera,
+    dias_mora_maximo: Number(param.dias_mora_maximo || 0),
+    contador_pago_sostenido: Number(param.contador_pago_sostenido || 0),
+    cuotas: filas.map((f: any): CuotaCartera => ({
+      numero: Number(f.numero),
+      fecha_vencimiento: f.fecha_vencimiento,
+      capital: n(f.capital), interes: n(f.interes), iva: n(f.iva), monto_pagado: n(f.monto_pagado),
+      estatus_cuota: f.estatus_cuota,
+      dias_atraso_cuota: Number(f.dias_atraso_cuota || 0),
+      contada_para_pago_sostenido: f.contada_para_pago_sostenido === true,
+      fecha_liquidacion: f.fecha_liquidacion ?? null,
+    })),
+  };
+}
+
+const CAMPOS_CUOTA = ["monto_pagado", "estatus_cuota", "dias_atraso_cuota", "contada_para_pago_sostenido", "fecha_liquidacion", "iva"] as const;
+
+/**
+ * Persiste el resultado de una transición: cuotas que cambiaron, columnas de
+ * cartera del maestro y bitácora. La etapa la escribe el llamador (el EOD junto
+ * con el devengo; el pago junto con la póliza de rehabilitación).
+ */
+async function guardarEstadoCartera(
+  tx: any, creditoId: string, antes: EstadoCartera, despues: EstadoCartera, eventos: EventoCartera[],
+  ctx: { fecha: string; origen: "EOD" | "PAGO"; cierreId?: string | null },
+) {
+  const previas = new Map(antes.cuotas.map(c => [c.numero, c]));
+  const cambios = despues.cuotas
+    .filter(c => {
+      const a = previas.get(c.numero);
+      return !a || CAMPOS_CUOTA.some(k => (a[k] ?? null) !== (c[k] ?? null));
+    })
+    .map(c => ({
+      numero: c.numero, monto_pagado: c.monto_pagado, estatus_cuota: c.estatus_cuota,
+      dias_atraso_cuota: c.dias_atraso_cuota, contada_para_pago_sostenido: c.contada_para_pago_sostenido,
+      fecha_liquidacion: c.fecha_liquidacion ?? null, iva: c.iva,
+    }));
+  if (cambios.length) {
+    // Un solo UPDATE para todas las cuotas; el json se arma aquí, no se lee de una columna.
+    await tx`
+      UPDATE "EFINANCIANET_DB"."J_CREDITO_AMORTIZACIONES" a
+      SET monto_pagado = c.monto_pagado, estatus_cuota = c.estatus_cuota, dias_atraso_cuota = c.dias_atraso_cuota,
+          contada_para_pago_sostenido = c.contada_para_pago_sostenido, fecha_liquidacion = c.fecha_liquidacion,
+          iva = c.iva, updated_at = now()
+      FROM jsonb_to_recordset(${JSON.stringify(cambios)}::jsonb) AS c(
+        numero int, monto_pagado numeric, estatus_cuota text, dias_atraso_cuota int,
+        contada_para_pago_sostenido boolean, fecha_liquidacion date, iva numeric)
+      WHERE a.credito_id = ${creditoId}::uuid AND a.numero = c.numero`;
+  }
+  await tx`
+    UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+    SET sub_estatus_cartera = ${despues.sub_estatus_cartera}, dias_mora_maximo = ${despues.dias_mora_maximo},
+        contador_pago_sostenido = ${despues.contador_pago_sostenido}, updated_at = now()
+    WHERE credito_id = ${creditoId}::uuid`;
+  if (eventos.length) {
+    await tx`
+      INSERT INTO "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA" ${tx(eventos.map(e => ({
+        credito_id: creditoId, fecha_operativa: ctx.fecha, origen: ctx.origen, evento: e.tipo,
+        etapa_anterior: antes.etapa_riesgo, etapa_nueva: despues.etapa_riesgo,
+        sub_estatus_anterior: antes.sub_estatus_cartera, sub_estatus_nuevo: despues.sub_estatus_cartera,
+        contador_pago_sostenido: despues.contador_pago_sostenido,
+        numero_cuota: "numero" in e ? e.numero : null,
+        detalle: JSON.stringify(e),
+        eod_cierre_id: ctx.cierreId ?? null,
+      })))}`;
+  }
+}
+
+// ─── Auxiliar y pólizas ─────────────────────────────────────────────────────
+
+async function registrarAuxiliar(
+  tx: any, param: any, fecha: string, etapa: number, movs: Movimiento[], referencia: string | null,
+  cierreId: string | null = null,
+) {
+  if (!movs.length) return;
+  await tx`
+    INSERT INTO "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" ${tx(movs.map(m => ({
+      credito_id: param.credito_id, fecha_operativa: fecha, producto_id: param.producto_id, moneda: param.moneda,
+      etapa, evento_codigo: m.evento, componente_codigo: m.componente, monto: m.monto, referencia,
+      eod_cierre_id: cierreId,
+    })))}`;
+}
+
+interface GrupoPendiente { fecha_operativa: unknown; producto_id: string; moneda: string; etapa: number; evento_codigo: string }
+
+/**
+ * Convierte en UNA póliza los renglones sin póliza de un grupo, dentro de `tx`.
+ * Lanza 422 si no cuadra o el producto no tiene la guía (el llamador decide
+ * si eso revierte sólo el grupo o todo el cierre).
+ */
+async function contabilizarGrupo(
+  tx: any, g: GrupoPendiente, motor: any[],
+  filtro: { creditoId?: string | null; cierreId?: string | null },
+  extra: Record<string, unknown> = {},
+) {
+  const fecha = iso(g.fecha_operativa);
+  const credito = filtro.creditoId ?? null;
+  const cierre = filtro.cierreId ?? null;
+  const journalId = crypto.randomUUID();
+  // Marcar y leer en un solo paso: dos procesos simultáneos no toman el mismo renglón.
+  const filas: RenglonAuxiliar[] = await tx`
+    UPDATE "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" SET journal_id = ${journalId}::uuid
+    WHERE journal_id IS NULL
+      AND fecha_operativa = ${fecha}::date AND producto_id = ${g.producto_id}::uuid
+      AND moneda = ${g.moneda} AND etapa = ${g.etapa} AND evento_codigo = ${g.evento_codigo}
+      AND (${credito}::uuid IS NULL OR credito_id = ${credito}::uuid)
+      AND (${cierre}::uuid IS NULL OR eod_cierre_id = ${cierre}::uuid)
+    RETURNING credito_id::text, fecha_operativa::text, producto_id::text, moneda, etapa,
+              evento_codigo, componente_codigo, monto::float8 AS monto`;
+  if (!filas.length) return null;
+
+  const [grupo] = agruparRenglones(filas);
+  const poliza = construirPoliza(grupo, motor);
+  if (!poliza.ok) {
+    throw falla(`${g.evento_codigo} · ${fecha} · etapa ${g.etapa}: ${poliza.error}`, 422);
+  }
+  const { encabezado: e, detalle } = payloadPoliza(grupo, poliza);
+
+  await tx`
+    INSERT INTO "EFINANCIANET_DB"."J_GL_JOURNAL_ENCABEZADO"
+      (id, journal_date, producto_id, event_code, account_id, currency, total_debit, total_credit, status, created_at, data)
+    VALUES (${journalId}::uuid, ${e.journal_date}::date, ${e.producto_id}::uuid, ${e.event_code},
+            ${e.account_id}::uuid, ${e.currency}, ${e.total_debit}, ${e.total_credit}, ${e.status}, now(),
+            ${tx.json({ ...e.data, ...extra })})`;
+  await tx`
+    INSERT INTO "EFINANCIANET_DB"."J_GL_JOURNAL_DETALLE" ${tx(detalle.map(d => ({ journal_id: journalId, ...d })))}`;
+  return { journal_id: journalId, creditos: grupo.creditos.length, total: poliza.totalDebito, partidas: detalle.length };
+}
+
+/**
+ * Convierte en pólizas los renglones del auxiliar sin journal_id, una por
+ * Fecha + Producto + Moneda + Etapa + Evento. Cada póliza es atómica: si no
+ * cuadra o el producto no tiene la guía, sus renglones quedan pendientes.
+ *
+ * Con `creditoId` (eventos en línea) sólo toma los renglones de ese crédito, así
+ * la póliza en línea es de un solo crédito y lleva su account_id.
+ */
+async function contabilizarPendientes(f: { hasta?: string; creditoId?: string }) {
+  const credito = f.creditoId ?? null;
+  const hasta = f.hasta ?? null;
+  const grupos = await sql`
+    SELECT DISTINCT fecha_operativa, producto_id, moneda, etapa, evento_codigo
+    FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE"
+    WHERE journal_id IS NULL
+      AND (${hasta}::date IS NULL OR fecha_operativa <= ${hasta}::date)
+      AND (${credito}::uuid IS NULL OR credito_id = ${credito}::uuid)
+    ORDER BY fecha_operativa, producto_id, moneda, etapa, evento_codigo`;
+
+  const cache = new Map<string, any[]>();
+  const polizas: any[] = [];
+  const errores: any[] = [];
+
+  for (const g of grupos) {
+    const clave = { fecha_operativa: iso(g.fecha_operativa), producto_id: g.producto_id, moneda: g.moneda, etapa: g.etapa, evento: g.evento_codigo };
+    try {
+      const motor = await motorContableProducto(sql, String(g.producto_id), cache);
+      // Cada póliza en su propia transacción: si una falla, las demás siguen.
+      const res = await sql.begin((tx: any) => contabilizarGrupo(tx, g as GrupoPendiente, motor, { creditoId: credito }));
+      if (res) polizas.push({ ...clave, ...res });
+    } catch (e: any) {
+      errores.push({ ...clave, error: e?.message ?? String(e) });
+    }
+  }
+  return { polizas, errores };
+}
+
+// ─── POST /originar — EVT_CR_ORIG ───────────────────────────────────────────
+
+app.post(`${P}/originar`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const creditoId = String(b.credito_id || "");
+    const tipoCartera = String(b.tipo_cartera || "").toUpperCase();
+    const convencion = String(b.convencion || "ACT/360").toUpperCase() as ConvencionDias;
+    if (!creditoId) return c.json({ error: "credito_id es requerido" }, 400);
+    if (!esIso(b.fecha_desembolso)) return c.json({ error: "fecha_desembolso (aaaa-mm-dd) es requerida" }, 400);
+    if (!REGIMEN_POR_CARTERA[tipoCartera]) return c.json({ error: "tipo_cartera debe ser CONSUMO, COMERCIAL o VIVIENDA" }, 400);
+    if (!CONVENCIONES.includes(convencion)) return c.json({ error: `convencion debe ser una de ${CONVENCIONES.join(", ")}` }, 400);
+
+    const regimen: RegimenIvaInteres = b.regimen_iva || REGIMEN_POR_CARTERA[tipoCartera];
+    const tasaIva = b.tasa_iva != null ? n(b.tasa_iva) : TASA_IVA_GENERAL;
+    const moneda = String(b.moneda || "MXN").toUpperCase();
+
+    // Sólo la columna física: no se lee el jsonb de la cuenta.
+    const [cuenta] = await sql`
+      SELECT producto_id FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${creditoId}::uuid`;
+    if (!cuenta) return c.json({ error: "El crédito no existe en J_CUENTAS_CORP_CLIENTES" }, 404);
+    const productoId = b.producto_id || cuenta.producto_id;
+    if (!productoId) return c.json({ error: "El crédito no tiene producto: no se puede contabilizar" }, 422);
+
+    let calendario: FilaCalendario[] = Array.isArray(b.calendario) ? b.calendario : [];
+    if (!calendario.length) {
+      const filas = await sql`
+        SELECT numero_pago, fecha::date AS fecha, capital::text AS capital, interes::text AS interes
+        FROM "EFINANCIANET_DB"."J_CALEN_PAGOS_AMORTIZA"
+        WHERE cotizacion_id = ${creditoId}::uuid ORDER BY numero_pago`;
+      calendario = filas.map((f: any) => ({
+        numero: Number(f.numero_pago), fechaPago: iso(f.fecha),
+        capital: montoTexto(f.capital), interes: montoTexto(f.interes),
+      }));
+    }
+    if (!calendario.length) return c.json({ error: "El crédito no tiene calendario en J_CALEN_PAGOS_AMORTIZA ni en el cuerpo." }, 422);
+
+    const datos: DatosCredito = {
+      fechaDesembolso: b.fecha_desembolso,
+      principal: n(b.principal),
+      comisionApertura: n(b.comision_apertura),
+      costosDirectos: n(b.costos_directos),
+      tasaNominalAnual: n(b.tasa_nominal_anual),
+      convencion,
+      calendario,
+    };
+    const plan = construirPlanEfectivo(datos);
+    const ivaComision = ivaComisionApertura(datos.comisionApertura, tasaIva);
+
+    await sql.begin(async (tx: any) => {
+      const [previo] = await tx`
+        SELECT 1 FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" WHERE credito_id = ${creditoId}::uuid LIMIT 1`;
+      if (previo) throw falla("El crédito ya tiene movimientos contables: no se puede volver a originar.", 409);
+
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_BOLSA_IVA_MOV" WHERE credito_id = ${creditoId}::uuid`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_BOLSA_IVA" WHERE credito_id = ${creditoId}::uuid`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_CREDITO_PLAN_EFECTIVO" WHERE credito_id = ${creditoId}::uuid`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA" WHERE credito_id = ${creditoId}::uuid`;
+      // Borra también sus cuotas (J_CREDITO_AMORTIZACIONES, ON DELETE CASCADE).
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid`;
+
+      const [param] = await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+          (credito_id, tipo_cartera, producto_id, moneda, fecha_desembolso, principal, comision_apertura,
+           iva_comision_apertura, costos_directos, tasa_nominal_anual, convencion_dias, regimen_iva, tasa_iva,
+           tie_anual, monto_neto_desembolsado, comision_diferida_neta, saldo_capital, dias_etapa2, dias_etapa3)
+        VALUES (${creditoId}::uuid, ${tipoCartera}, ${productoId}::uuid, ${moneda}, ${datos.fechaDesembolso}::date,
+           ${datos.principal}, ${datos.comisionApertura}, ${ivaComision}, ${datos.costosDirectos},
+           ${datos.tasaNominalAnual}, ${convencion}, ${regimen}, ${tasaIva}, ${plan.tieAnual},
+           ${plan.montoNetoDesembolsado}, ${plan.comisionDiferidaNeta}, ${datos.principal},
+           ${n(b.dias_etapa2) || 31}, ${n(b.dias_etapa3) || 90})
+        RETURNING credito_id, producto_id, moneda`;
+
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_CREDITO_PLAN_EFECTIVO" ${tx(plan.periodos.map(p => ({
+          credito_id: creditoId, numero_periodo: p.numero, fecha_inicio: p.fechaInicio, fecha_fin: p.fechaFin,
+          dias: p.dias, saldo_insoluto_inicio: p.saldoInsolutoInicio, costo_amortizado_inicio: p.costoAmortizadoInicio,
+          tie_periodo: p.tiePeriodo, interes_efectivo: p.interesEfectivo, interes_nominal: p.interesNominal,
+          amortizacion_comision: p.amortizacionComision, capital: p.capital, flujo: p.flujo,
+          costo_amortizado_fin: p.costoAmortizadoFin,
+        })))}`;
+
+      // Tabla de amortización con estado por cuota (ciclo de deterioro y rehabilitación).
+      // IVA de la cuota: estimado sobre el interés nominal; exento → 0. El EOD lo
+      // fija al cerrar el periodo con el IVA devengado (sobre interés real depende de la UDI).
+      const ivaCuota = (interes: number) => (regimen === "INTERES_NOMINAL" ? r2(interes * tasaIva) : 0);
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_CREDITO_AMORTIZACIONES" ${tx(plan.periodos.map(p => ({
+          credito_id: creditoId, numero: p.numero, fecha_vencimiento: p.fechaFin,
+          capital: r2(p.capital), interes: r2(p.interesNominal), iva: ivaCuota(p.interesNominal),
+        })))}`;
+
+      // IVA de la comisión: se causa y se cobra al originar → directo a trasladado cobrado.
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA" (credito_id, concepto, iva_trasladado_cobrado)
+        VALUES (${creditoId}::uuid, 'COMISION_APERTURA', ${ivaComision}), (${creditoId}::uuid, 'INTERES', 0)`;
+      if (ivaComision > 0) {
+        await tx`
+          INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV" (credito_id, concepto, fecha, tipo, monto)
+          VALUES (${creditoId}::uuid, 'COMISION_APERTURA', ${datos.fechaDesembolso}::date, 'ORIGINACION', ${ivaComision})`;
+      }
+
+      await registrarAuxiliar(tx, param, datos.fechaDesembolso, 1, movimientosOriginacion({
+        principal: datos.principal, comision: datos.comisionApertura, ivaComision, costosDirectos: datos.costosDirectos,
+      }), "ORIGINACION");
+    });
+
+    const contable = await contabilizarPendientes({ creditoId });
+    return c.json({
+      ok: true,
+      credito_id: creditoId,
+      tie_anual: plan.tieAnual,
+      monto_neto_desembolsado: plan.montoNetoDesembolsado,
+      comision_diferida_neta: plan.comisionDiferidaNeta,
+      iva_comision_apertura: ivaComision,
+      abono_bancos: r2(datos.principal - datos.comisionApertura - ivaComision - (datos.costosDirectos || 0)),
+      regimen_iva: regimen,
+      periodos: plan.periodos.length,
+      residual_costo_amortizado: plan.residualCostoAmortizado,
+      contable,
+    }, 201);
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── POST /cierre-diario ────────────────────────────────────────────────────
+
+/** Días de atraso del aviso más antiguo sin pagar al corte. */
+async function diasMora(db: any, creditoId: string, fecha: string): Promise<number> {
+  const [r] = await db`
+    SELECT COALESCE(MAX(${fecha}::date - fecha_compromiso::date), 0)::int AS dias
+    FROM "EFINANCIANET_DB"."J_FACTURAS"
+    WHERE solicitud_id = ${creditoId}::uuid
+      AND sub_tipo = 'Amortizacion'
+      AND COALESCE(tipo, 'Por Cobrar') <> 'Por Pagar'
+      AND estatus <> 'Pagado' AND estatus NOT ILIKE 'cancel%'
+      AND fecha_compromiso::date < ${fecha}::date`;
+  return Math.max(0, Number(r?.dias || 0));
+}
+
+/**
+ * Cierre de un crédito a `fecha` dentro de `tx` (no abre transacción propia:
+ * el EOD mete todos los créditos en una sola). Orden:
+ *   1. Devengo diario con la etapa vigente (balance en Etapas 1-2; cuentas de
+ *      orden en Etapa 3 vía EVT_CR_DEV_E3_ORD).
+ *   2. Cuotas exigibles (vencimiento + días de gracia del producto): estatus,
+ *      días de atraso y EVT_CR_EXIGIBLE; reinicio del pago sostenido si aplica.
+ *   3. Deterioro: criterio del producto → Etapa 3 y EVT_CR_TRASP_E3 sobre los
+ *      saldos ya devengados y reclasificados hoy.
+ * `cierreId` marca lo generado por un cierre EOD para poder revertirlo.
+ * `productos` guarda los parámetros de cartera ya leídos en esta corrida.
+ */
+async function cerrarCredito(
+  tx: any, param: any, fecha: string, permitirUdiMock: boolean, cierreId: string | null = null,
+  productos: Map<string, ParametrosCarteraProducto> = new Map(),
+): Promise<ResultadoCredito & { traspaso_e3?: Movimiento[]; eventos_cartera?: string[] }> {
+  const creditoId = String(param.credito_id);
+
+  // Bloquea el crédito: dos cierres simultáneos no pueden devengar dos veces.
+  const [actual] = await tx`
+    SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+    WHERE credito_id = ${creditoId}::uuid FOR UPDATE`;
+  const ultima = actual?.ultima_fecha_devengo ? iso(actual.ultima_fecha_devengo) : null;
+  if (!actual || ultima !== (param.ultima_fecha_devengo ? iso(param.ultima_fecha_devengo) : null)) {
+    throw new Error("Otro cierre avanzó este crédito mientras se calculaba; vuelva a ejecutar.");
+  }
+  const desde = ultima ?? iso(actual.fecha_desembolso);
+  if (desde >= fecha) return { credito_id: creditoId, dias: 0 };
+
+  const plan = await leerPlan(tx, creditoId, actual);
+  const etapaPrev = Number(actual.etapa) as Etapa;
+
+  // ── 1. Devengo diario ──────────────────────────────────────────────────────
+  let udi;
+  if (actual.regimen_iva === "INTERES_REAL") {
+    const inicio = plan.periodos.find(p => p.fechaFin > desde)?.fechaInicio || desde;
+    const valores = await tx`
+      SELECT fecha, valor FROM "EFINANCIANET_DB"."J_UDIS"
+      WHERE fecha BETWEEN (${inicio}::date - 10) AND ${fecha}::date
+        AND (fuente <> 'MOCK' OR ${permitirUdiMock}::boolean)`;
+    udi = crearBuscadorUdi(valores.map((v: any) => ({ fecha: iso(v.fecha), valor: n(v.valor) })));
+  }
+
+  // Con la etapa vigente al iniciar el cierre: el día en que cae a Etapa 3 se
+  // devenga en balance y el traspaso lo reclasifica junto con el resto.
+  const dias: DevengoDia[] = devengoRango(plan, desde, fecha, {
+    etapa: etapaPrev, regimenIva: actual.regimen_iva, tasaIva: n(actual.tasa_iva), udi,
+  });
+
+  const suma = (pred: (d: DevengoDia) => boolean, k: keyof DevengoDia) =>
+    r2(dias.filter(pred).reduce((s, d) => s + Number(d[k] || 0), 0));
+  const enBalance = (d: DevengoDia) => d.destino === "BALANCE";
+  const enOrden = (d: DevengoDia) => d.destino === "CUENTAS_ORDEN";
+
+  if (dias.length) {
+    await tx`
+      INSERT INTO "EFINANCIANET_DB"."J_DEVENGO_DIARIO" ${tx(dias.map(d => ({
+        credito_id: creditoId, fecha: d.fecha, tipo: "DIARIO",
+        numero_periodo: d.numeroPeriodo, dia_periodo: d.diaPeriodo, dias_periodo: d.diasPeriodo,
+        etapa: d.etapa, destino: d.destino,
+        interes_efectivo: d.interesEfectivo, interes_nominal: d.interesNominal,
+        amortizacion_comision: d.amortizacionComision, iva_interes: d.ivaInteres,
+        interes_nominal_acum_periodo: d.interesNominalAcumPeriodo,
+        ajuste_inflacion_acum_periodo: d.ajusteInflacionAcumPeriodo,
+        udi_inicio_periodo: d.udiInicioPeriodo, udi_dia: d.udiDia,
+        eod_cierre_id: cierreId,
+      })))}`;
+    // Auxiliar: cada día con su propia fecha operativa (EVT_CR_DEV_EOD o EVT_CR_DEV_E3_ORD).
+    for (const d of dias) {
+      await registrarAuxiliar(tx, actual, d.fecha, d.etapa, movimientosDevengo(d), `DEVENGO ${d.fecha}`, cierreId);
+    }
+  }
+
+  const ivaBalance = suma(enBalance, "ivaInteres");
+  const ivaOrden = suma(enOrden, "ivaInteres");
+  const bolsaAntes = await leerBolsaInteres(tx, creditoId, true);
+  const bolsa: BolsaIva = {
+    ...bolsaAntes,
+    devengadoNoCobrado: r2(bolsaAntes.devengadoNoCobrado + ivaBalance),
+    cuentasOrden: r2(bolsaAntes.cuentasOrden + ivaOrden),
+  };
+  await guardarBolsaInteres(tx, creditoId, bolsa);
+  const movsBolsa = [
+    { tipo: "DEVENGO", monto: ivaBalance },
+    { tipo: "CUENTAS_ORDEN", monto: ivaOrden },
+  ].filter(m => m.monto !== 0);
+  if (movsBolsa.length) {
+    await tx`INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV" ${tx(movsBolsa.map(m => ({
+      credito_id: creditoId, concepto: "INTERES", fecha, tipo: m.tipo, monto: m.monto, eod_cierre_id: cierreId,
+    })))}`;
+  }
+
+  // Saldos del auxiliar ya con el devengo de hoy.
+  const capital = n(actual.saldo_capital);
+  const interesDevengado = r2(n(actual.interes_devengado_no_cobrado) + suma(enBalance, "interesNominal"));
+  const comisionPendiente = r2(n(actual.comision_diferida_neta) - n(actual.comision_amortizada_acum) - suma(enBalance, "amortizacionComision"));
+  let capitalExigible = n(actual.capital_exigible);
+  let interesExigible = n(actual.interes_exigible);
+
+  // ── 2. Cuotas exigibles y 3. deterioro (CarteraEstadoService) ──────────────
+  // Sin tabla de amortización (créditos anteriores): días de mora de los avisos.
+  const cartera = await leerEstadoCartera(tx, actual);
+  let transicion: ResultadoTransicion | null = null;
+  let mora: number;
+  let etapa: Etapa;
+  if (cartera) {
+    const pc = await parametrosCartera(tx, String(actual.producto_id), productos);
+    transicion = CarteraEstadoService.cierreDiario(cartera, fecha, pc, { diasEtapa2: Number(actual.dias_etapa2) });
+    mora = transicion.estado.dias_mora_maximo;
+    etapa = numeroDeEtapa(transicion.estado.etapa_riesgo);
+
+    // IVA de la cuota = IVA devengado del periodo, fijado al cerrarlo. Sobre interés
+    // real sólo se conoce entonces (UDI); sobre nominal corrige el redondeo diario.
+    // Así cobrar el 100 % de la cuota nunca excede el IVA devengado.
+    const cerrados = plan.periodos.filter(p => p.fechaFin > desde && p.fechaFin <= fecha).map(p => p.numero);
+    if (actual.regimen_iva !== "EXENTO" && cerrados.length) {
+      const ivas = await tx`
+        SELECT numero_periodo, SUM(iva_interes)::float8 AS iva
+        FROM "EFINANCIANET_DB"."J_DEVENGO_DIARIO"
+        WHERE credito_id = ${creditoId}::uuid AND tipo = 'DIARIO' AND numero_periodo IN ${tx(cerrados)}
+        GROUP BY numero_periodo`;
+      for (const v of ivas) {
+        const cuota = transicion.estado.cuotas.find(c => c.numero === Number(v.numero_periodo));
+        if (cuota && cuota.estatus_cuota !== "PAGADA") cuota.iva = r2(n(v.iva));
+      }
+    }
+  } else {
+    mora = await diasMora(tx, creditoId, fecha);
+    etapa = determinarEtapa(mora, etapaPrev, {
+      params: { diasEtapa2: Number(actual.dias_etapa2), diasEtapa3: Number(actual.dias_etapa3) },
+    });
+  }
+
+  // EVT_CR_EXIGIBLE: sólo la cuota (capital + interés devengado). En Etapa 3 ya
+  // todo está en cuentas de Etapa 3: cambia el estatus, no hay reclasificación.
+  const exigibles: CuotaExigible[] = [];
+  for (const ev of transicion?.eventos ?? []) {
+    if (ev.tipo !== "CUOTA_EXIGIBLE") continue;
+    const cuota = transicion!.estado.cuotas.find(c => c.numero === ev.numero)!;
+    const pend = pendienteCuota(cuota);
+    let cap = 0, int = 0;
+    if (etapaPrev < 3) {
+      // Tope: lo que el auxiliar tiene por vencer (nunca reclasifica de más).
+      cap = r2(Math.max(0, Math.min(pend.capital, capital - capitalExigible)));
+      int = r2(Math.max(0, Math.min(pend.interes, interesDevengado - interesExigible)));
+      capitalExigible = r2(capitalExigible + cap);
+      interesExigible = r2(interesExigible + int);
+    }
+    exigibles.push({ numero: cuota.numero, monto: pend.total, capital: cap, interes: int, dias_atraso: cuota.dias_atraso_cuota });
+  }
+  const movsExigible = movimientosExigible({
+    capital: r2(exigibles.reduce((t, e) => t + e.capital, 0)),
+    interes: r2(exigibles.reduce((t, e) => t + e.interes, 0)),
+  });
+  if (movsExigible.length) {
+    await registrarAuxiliar(tx, actual, fecha, etapaPrev, movsExigible,
+      `EXIGIBLE cuotas ${exigibles.filter(e => e.capital || e.interes).map(e => e.numero).join(",")}`, cierreId);
+  }
+
+  // EVT_CR_TRASP_E3: el 100 % de los saldos de Etapa 1/2 (por vencer y exigibles) a Etapa 3.
+  let traspaso: Movimiento[] = [];
+  const criterio = transicion?.eventos.find(e => e.tipo === "TRASPASO_ETAPA3");
+  if (etapaPrev < 3 && etapa === 3) {
+    traspaso = movimientosTraspasoE3({
+      capital, capitalExigible, interesDevengado, interesExigible,
+      ivaDevengado: bolsa.devengadoNoCobrado, comisionPendiente,
+    });
+    const ref = criterio && criterio.tipo === "TRASPASO_ETAPA3"
+      ? `TRASPASO_E3 ${criterio.criterio} mora=${criterio.dias_mora} cuotas=${criterio.cuotas_vencidas}`
+      : `TRASPASO_E3 mora=${mora}`;
+    await registrarAuxiliar(tx, actual, fecha, 3, traspaso, ref, cierreId);
+    // En Etapa 3 no se distingue lo exigible: todo quedó en cuentas de Etapa 3.
+    capitalExigible = 0;
+    interesExigible = 0;
+  }
+
+  await tx`
+    UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+    SET etapa = ${etapa}, dias_mora = ${mora},
+        fecha_cambio_etapa = CASE WHEN etapa <> ${etapa} THEN ${fecha}::date ELSE fecha_cambio_etapa END,
+        comision_amortizada_acum = comision_amortizada_acum + ${suma(enBalance, "amortizacionComision")},
+        interes_devengado_no_cobrado = ${interesDevengado},
+        interes_cuentas_orden = interes_cuentas_orden + ${suma(enOrden, "interesNominal")},
+        capital_exigible = ${capitalExigible},
+        interes_exigible = ${interesExigible},
+        ultima_fecha_devengo = ${fecha}::date,
+        updated_at = now()
+    WHERE credito_id = ${creditoId}::uuid`;
+
+  if (cartera && transicion) {
+    await guardarEstadoCartera(tx, creditoId, cartera, transicion.estado, transicion.eventos, { fecha, origen: "EOD", cierreId });
+  }
+
+  return {
+    credito_id: creditoId,
+    dias: dias.length,
+    etapa_anterior: etapaPrev,
+    etapa,
+    dias_mora: mora,
+    traspaso_e3: traspaso.length > 0 ? traspaso : undefined,
+    eventos_cartera: transicion?.eventos.length ? transicion.eventos.map(e => e.tipo) : undefined,
+    exigibles: exigibles.length ? exigibles : undefined,
+    criterio_e3: criterio && criterio.tipo === "TRASPASO_ETAPA3"
+      ? { criterio: criterio.criterio, cuotas_vencidas: criterio.cuotas_vencidas } : undefined,
+    interes_nominal: suma(enBalance, "interesNominal"),
+    interes_cuentas_orden: suma(enOrden, "interesNominal"),
+    amortizacion_comision: suma(enBalance, "amortizacionComision"),
+    iva_balance: ivaBalance,
+    iva_cuentas_orden: ivaOrden,
+  };
+}
+
+app.post(`${P}/cierre-diario`, async (c) => {
+  try {
+    const b = await c.req.json().catch(() => ({}));
+    const fecha = String(b.fecha || "");
+    if (!esIso(fecha)) return c.json({ error: "fecha (aaaa-mm-dd) es requerida" }, 400);
+    const lote = Math.min(Math.max(Number(b.lote) || 200, 1), 1000);
+    const permitirUdiMock = b.permitir_udi_mock === true;
+    const creditoId = b.credito_id ?? null;
+
+    // Por lotes y en serie: una corrida no satura la base.
+    const params = await sql`
+      SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+      WHERE estatus = 'ACTIVO'
+        AND (ultima_fecha_devengo IS NULL OR ultima_fecha_devengo < ${fecha}::date)
+        AND (${creditoId}::uuid IS NULL OR credito_id = ${creditoId}::uuid)
+      ORDER BY credito_id
+      LIMIT ${lote}`;
+
+    const resultados: any[] = [];
+    const errores: any[] = [];
+    const productos = new Map<string, ParametrosCarteraProducto>();
+    for (const p of params) {
+      // Aquí cada crédito es su propia transacción (el EOD, en cambio, es una sola).
+      try { resultados.push(await sql.begin((tx: any) => cerrarCredito(tx, p, fecha, permitirUdiMock, null, productos))); }
+      catch (e: any) { errores.push({ credito_id: p.credito_id, error: e?.message ?? String(e) }); }
+    }
+    const [pend] = await sql`
+      SELECT COUNT(*)::int AS n FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+      WHERE estatus = 'ACTIVO' AND (ultima_fecha_devengo IS NULL OR ultima_fecha_devengo < ${fecha}::date)`;
+
+    // Mayor: pólizas sumarizadas de todo lo pendiente hasta la fecha. Si quedan
+    // créditos por cerrar (otro lote), se contabilizan en la siguiente corrida.
+    const contable = b.contabilizar === false ? null : await contabilizarPendientes({ hasta: fecha });
+
+    return c.json({
+      ok: errores.length === 0 && !contable?.errores.length,
+      fecha, procesados: resultados.length, pendientes: pend.n, resultados, errores, contable,
+    });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── POST /pago-ordinario — EVT_CR_PAGO_ORD / EVT_CR_PAGO_E3 ───────────────
+
+/**
+ * Aplica el pago a las cuotas con CarteraEstadoService. Si completa el pago
+ * sostenido: EVT_CR_REHAB_E1 (saldos de Etapa 3 a Etapa 1; lo que estaba en
+ * cuentas de orden pasa a balance) y el devengo vuelve a balance.
+ * `bolsa`: la bolsa de IVA ya con el cobro aplicado.
+ */
+async function aplicarPagoCartera(
+  tx: any, param: any, fecha: string, monto: number, bolsa: BolsaIva, referencia: string | null,
+) {
+  const creditoId = String(param.credito_id);
+  const antes = await leerEstadoCartera(tx, param);
+  if (!antes) return null;   // crédito sin tabla de amortización: sin ciclo de cartera
+  const pc = await parametrosCartera(tx, String(param.producto_id), new Map());
+  const t = CarteraEstadoService.aplicarPago(antes, { fecha, monto }, pc);
+  await guardarEstadoCartera(tx, creditoId, antes, t.estado, t.eventos, { fecha, origen: "PAGO" });
+
+  let rehabilitacion: Parameters<typeof movimientosRehabilitacion>[0] | null = null;
+  if (t.eventos.some(e => e.tipo === "REHABILITACION")) {
+    const [s] = await tx`
+      SELECT saldo_capital::float8 AS capital, interes_devengado_no_cobrado::float8 AS interes,
+             interes_cuentas_orden::float8 AS interes_orden,
+             (comision_diferida_neta - comision_amortizada_acum)::float8 AS comision
+      FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid`;
+    rehabilitacion = {
+      capital: n(s.capital), interesDevengado: n(s.interes), ivaDevengado: bolsa.devengadoNoCobrado,
+      comisionPendiente: n(s.comision), interesOrden: n(s.interes_orden), ivaOrden: bolsa.cuentasOrden,
+    };
+    await registrarAuxiliar(tx, param, fecha, 1, movimientosRehabilitacion(rehabilitacion), referencia ?? "REHABILITACION");
+    await tx`
+      UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+      SET etapa = 1, fecha_cambio_etapa = ${fecha}::date,
+          interes_devengado_no_cobrado = interes_devengado_no_cobrado + interes_cuentas_orden,
+          interes_cuentas_orden = 0, updated_at = now()
+      WHERE credito_id = ${creditoId}::uuid`;
+    if (bolsa.cuentasOrden !== 0) {
+      await guardarBolsaInteres(tx, creditoId, {
+        ...bolsa, devengadoNoCobrado: r2(bolsa.devengadoNoCobrado + bolsa.cuentasOrden), cuentasOrden: 0,
+      });
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV" ${tx([
+          { credito_id: creditoId, concepto: "INTERES", fecha, tipo: "DEVENGO", monto: bolsa.cuentasOrden, referencia: "REHABILITACION" },
+          { credito_id: creditoId, concepto: "INTERES", fecha, tipo: "CUENTAS_ORDEN", monto: -bolsa.cuentasOrden, referencia: "REHABILITACION" },
+        ])}`;
+    }
+  }
+
+  return {
+    etapa_riesgo: t.estado.etapa_riesgo,
+    sub_estatus_cartera: t.estado.sub_estatus_cartera,
+    contador_pago_sostenido: t.estado.contador_pago_sostenido,
+    pagos_sostenidos_requeridos: pc.num_pagos_sostenidos_requeridos,
+    dias_mora_maximo: t.estado.dias_mora_maximo,
+    eventos: t.eventos,
+    remanente: t.remanente,
+    rehabilitacion,
+  };
+}
+
+app.post(`${P}/pago-ordinario`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const creditoId = String(b.credito_id || "");
+    const fecha = esIso(b.fecha) ? b.fecha : hoy();
+    const capital = r2(n(b.capital)), interes = r2(n(b.interes)), iva = r2(n(b.iva_interes));
+    if (!creditoId) return c.json({ error: "credito_id es requerido" }, 400);
+    if (capital < 0 || interes < 0 || iva < 0 || capital + interes + iva <= 0) {
+      return c.json({ error: "capital, interes e iva_interes deben ser ≥ 0 y sumar más de cero" }, 400);
+    }
+
+    const res = await sql.begin(async (tx: any) => {
+      const [param] = await tx`
+        SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid FOR UPDATE`;
+      if (!param) throw falla("El crédito no está originado en el módulo de devengo.", 404);
+      if (param.estatus !== "ACTIVO") throw falla(`El crédito está ${param.estatus}.`, 409);
+      const etapa = Number(param.etapa);
+      const bolsaAntes = await leerBolsaInteres(tx, creditoId, true);
+
+      // Lo cobrado sólo puede salir de lo devengado; cobrar más dejaría el mayor
+      // descuadrado contra el auxiliar. En Etapa 3 cuenta también lo de cuentas de orden.
+      let interesBalance = interes, interesOrden = 0;
+      // Etapas 1-2: lo exigible se cobra primero (sale de Cartera Vigente Exigible).
+      const capitalExigible = etapa === 3 ? 0 : r2(Math.min(capital, n(param.capital_exigible)));
+      const interesExigible = etapa === 3 ? 0 : r2(Math.min(interes, n(param.interes_exigible)));
+      if (etapa === 3) {
+        const rep = repartirCobroInteres(
+          { balance: n(param.interes_devengado_no_cobrado), cuentasOrden: n(param.interes_cuentas_orden) }, interes);
+        if (rep.excedente > 0) {
+          throw falla(`El interés cobrado (${interes}) excede el devengado (balance ${n(param.interes_devengado_no_cobrado)} + cuentas de orden ${n(param.interes_cuentas_orden)}): ejecute el cierre diario hasta ${fecha} antes del cobro.`, 409);
+        }
+        interesBalance = rep.deBalance;
+        interesOrden = rep.deCuentasOrden;
+      }
+      const ivaDisponible = etapa === 3 ? r2(bolsaAntes.devengadoNoCobrado + bolsaAntes.cuentasOrden) : bolsaAntes.devengadoNoCobrado;
+      if (iva > ivaDisponible) {
+        throw falla(`El IVA cobrado (${iva}) excede el IVA devengado (${ivaDisponible}): ejecute el cierre diario hasta ${fecha} antes del cobro.`, 409);
+      }
+      const cobro = aplicarCobroIva(bolsaAntes, iva);
+      await guardarBolsaInteres(tx, creditoId, cobro.bolsa);
+      if (iva > 0) {
+        await tx`
+          INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV"
+            (credito_id, concepto, fecha, tipo, monto, de_devengado, de_cuentas_orden, sin_devengo_previo, referencia)
+          VALUES (${creditoId}::uuid, 'INTERES', ${fecha}::date, 'COBRO', ${iva},
+                  ${cobro.deDevengado}, ${cobro.deCuentasOrden}, ${cobro.sinDevengoPrevio}, ${b.referencia ?? null})`;
+      }
+      await tx`
+        UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+        SET saldo_capital = saldo_capital - ${capital},
+            interes_devengado_no_cobrado = interes_devengado_no_cobrado - ${interesBalance},
+            interes_cuentas_orden = interes_cuentas_orden - ${interesOrden},
+            capital_exigible = capital_exigible - ${capitalExigible},
+            interes_exigible = interes_exigible - ${interesExigible},
+            updated_at = now()
+        WHERE credito_id = ${creditoId}::uuid`;
+      // Etapa 3: cuentas de Etapa 3 y reconocimiento de lo cobrado de cuentas de orden.
+      const movs = etapa === 3
+        ? movimientosPagoE3({ capital, interesBalance, interesOrden, ivaBalance: cobro.deDevengado, ivaOrden: cobro.deCuentasOrden })
+        : movimientosPago({ capital, interes, ivaInteres: iva, capitalExigible, interesExigible });
+      await registrarAuxiliar(tx, param, fecha, etapa, movs, b.referencia ?? null);
+
+      const cartera = await aplicarPagoCartera(tx, param, fecha, r2(capital + interes + iva), cobro.bolsa, b.referencia ?? null);
+      return { cobro, cartera, interes_de_cuentas_orden: interesOrden };
+    });
+
+    const contable = await contabilizarPendientes({ creditoId });
+    return c.json({
+      ok: !contable.errores.length,
+      credito_id: creditoId, fecha, total_cobrado: r2(capital + interes + iva),
+      iva: res.cobro, interes_de_cuentas_orden: res.interes_de_cuentas_orden, cartera: res.cartera, contable,
+    });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── POST /prepago — EVT_CR_PREPAGO ─────────────────────────────────────────
+
+app.post(`${P}/prepago`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const creditoId = String(b.credito_id || "");
+    const fecha = String(b.fecha || "");
+    if (!creditoId || !esIso(fecha)) return c.json({ error: "credito_id y fecha (aaaa-mm-dd) son requeridos" }, 400);
+
+    const res = await sql.begin(async (tx: any) => {
+      const [param] = await tx`
+        SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid FOR UPDATE`;
+      if (!param) throw falla("El crédito no está originado en el módulo de devengo.", 404);
+      if (param.estatus !== "ACTIVO") throw falla(`El crédito ya está ${param.estatus}.`, 409);
+      if (Number(param.etapa) === 3) {
+        throw falla("El crédito está en Etapa 3: la liquidación requiere un evento de Etapa 3, que aún no está parametrizado.", 409);
+      }
+      const ultima = param.ultima_fecha_devengo ? iso(param.ultima_fecha_devengo) : iso(param.fecha_desembolso);
+      if (ultima < fecha) throw falla(`Ejecute el cierre diario hasta ${fecha} antes del prepago (último devengo: ${ultima}).`, 409);
+
+      const plan = await leerPlan(tx, creditoId, param);
+      const aceleracion = aceleracionPorPrepago(plan, n(param.comision_amortizada_acum));
+      const bolsa = await leerBolsaInteres(tx, creditoId, true);
+      const capital = n(param.saldo_capital);
+      const interes = n(param.interes_devengado_no_cobrado);
+      const iva = bolsa.devengadoNoCobrado;
+      const cobro = aplicarCobroIva(bolsa, iva);
+      await guardarBolsaInteres(tx, creditoId, cobro.bolsa);
+      if (iva > 0) {
+        await tx`
+          INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV" (credito_id, concepto, fecha, tipo, monto, de_devengado, referencia)
+          VALUES (${creditoId}::uuid, 'INTERES', ${fecha}::date, 'COBRO', ${iva}, ${iva}, 'PREPAGO')`;
+      }
+
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_DEVENGO_DIARIO"
+          (credito_id, fecha, tipo, etapa, destino, interes_efectivo, amortizacion_comision)
+        VALUES (${creditoId}::uuid, ${fecha}::date, 'ACELERACION_PREPAGO', ${param.etapa}, 'BALANCE', ${aceleracion}, ${aceleracion})`;
+      await tx`
+        UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+        SET comision_amortizada_acum = comision_diferida_neta, saldo_capital = 0,
+            interes_devengado_no_cobrado = 0, capital_exigible = 0, interes_exigible = 0,
+            estatus = 'PREPAGADO', updated_at = now()
+        WHERE credito_id = ${creditoId}::uuid`;
+      await registrarAuxiliar(tx, param, fecha, Number(param.etapa),
+        movimientosPrepago({
+          capital, interes, ivaInteres: iva, aceleracion,
+          capitalExigible: n(param.capital_exigible), interesExigible: n(param.interes_exigible),
+        }), b.referencia ?? "PREPAGO");
+      return { capital, interes, iva, aceleracion };
+    });
+
+    const contable = await contabilizarPendientes({ creditoId });
+    return c.json({
+      ok: !contable.errores.length, credito_id: creditoId, fecha,
+      total_a_cobrar: r2(res.capital + res.interes + res.iva),
+      ...res, contable,
+    });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── POST /polizas/contabilizar ─────────────────────────────────────────────
+
+app.post(`${P}/polizas/contabilizar`, async (c) => {
+  try {
+    const b = await c.req.json().catch(() => ({}));
+    if (b.hasta != null && !esIso(b.hasta)) return c.json({ error: "hasta debe ser aaaa-mm-dd" }, 400);
+    const r = await contabilizarPendientes({ hasta: b.hasta, creditoId: b.credito_id });
+    return c.json({ ok: !r.errores.length, ...r });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── POST /motor-contable/aplicar-plantilla ─────────────────────────────────
+
+app.post(`${P}/motor-contable/aplicar-plantilla`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const productoId = String(b.producto_id || "");
+    const dryRun = b.dry_run !== false;   // por omisión sólo muestra lo que haría
+    if (!productoId) return c.json({ error: "producto_id es requerido" }, 400);
+
+    const [eventos, componentes, cuentas] = await Promise.all([
+      sql`SELECT id::text, codigo, evento FROM "EFINANCIANET_DB"."J_CATALOGO_EVENTOS_CONTABLES"`,
+      sql`SELECT id::text, codigo, nombre FROM "EFINANCIANET_DB"."J_CATALOGO_COMPONENTES"`,
+      sql`SELECT id::text, cuenta_gl, nombre FROM "EFINANCIANET_DB"."J_CATALOGO_CATALOGOS_CONTABLES"`,
+    ]);
+    const nuevas = plantillaMotorContable({ eventos, componentes, cuentas } as any);
+
+    const resultado = await sql.begin(async (tx: any) => {
+      const [p] = await tx`SELECT data FROM "EFINANCIANET_DB"."J_PRODUCTOS" WHERE id = ${productoId}::uuid FOR UPDATE`;
+      if (!p) throw falla("Producto no encontrado", 404);
+      const data = decodificarData(p.data);
+      const antes = Array.isArray(data.motorContable) ? data.motorContable : [];
+      const despues = fusionarMotorContable(antes, nuevas);
+      if (!dryRun) {
+        await tx`UPDATE "EFINANCIANET_DB"."J_PRODUCTOS" SET data = ${tx.json({ ...data, motorContable: despues })} WHERE id = ${productoId}::uuid`;
+      }
+      return { filas_antes: antes.length, filas_despues: despues.length, filas_plantilla: nuevas.length };
+    });
+
+    return c.json({ ok: true, producto_id: productoId, dry_run: dryRun, ...resultado });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── GET /plan/:id ──────────────────────────────────────────────────────────
+
+app.get(`${P}/plan/:id`, async (c) => {
+  try {
+    const id = c.req.param("id");
+    const [param] = await sql`SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${id}::uuid`;
+    if (!param) return c.json({ error: "Crédito no originado en el módulo de devengo" }, 404);
+    const plan = await leerPlan(sql, id, param);
+    const bolsas = await sql`SELECT * FROM "EFINANCIANET_DB"."J_BOLSA_IVA" WHERE credito_id = ${id}::uuid`;
+    const [acum] = await sql`
+      SELECT COALESCE(SUM(interes_nominal) FILTER (WHERE destino = 'BALANCE'), 0) AS interes_balance,
+             COALESCE(SUM(interes_nominal) FILTER (WHERE destino = 'CUENTAS_ORDEN'), 0) AS interes_cuentas_orden,
+             COALESCE(SUM(amortizacion_comision), 0) AS comision_amortizada,
+             COUNT(*)::int AS dias
+      FROM "EFINANCIANET_DB"."J_DEVENGO_DIARIO" WHERE credito_id = ${id}::uuid`;
+    const [aux] = await sql`
+      SELECT COUNT(*) FILTER (WHERE journal_id IS NULL)::int AS renglones_sin_poliza,
+             COUNT(DISTINCT journal_id)::int AS polizas
+      FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" WHERE credito_id = ${id}::uuid`;
+    return c.json({ param, plan, bolsas, acumulados: acum, auxiliar: aux });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── UDIs ───────────────────────────────────────────────────────────────────
+
+app.post(`${P}/udis`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const fuente = b.fuente === "MANUAL" ? "MANUAL" : "BANXICO";
+    const valores = (Array.isArray(b.valores) ? b.valores : [])
+      .filter((v: any) => esIso(v?.fecha) && n(v?.valor) > 0)
+      .map((v: any) => ({ fecha: v.fecha, valor: n(v.valor), fuente }));
+    if (!valores.length) return c.json({ error: "valores: [{ fecha: 'aaaa-mm-dd', valor }] es requerido" }, 400);
+    await sql`
+      INSERT INTO "EFINANCIANET_DB"."J_UDIS" ${sql(valores)}
+      ON CONFLICT (fecha) DO UPDATE SET valor = EXCLUDED.valor, fuente = EXCLUDED.fuente`;
+    return c.json({ ok: true, cargados: valores.length });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+app.post(`${P}/udis/mock`, async (c) => {
+  try {
+    const b = await c.req.json();
+    if (!esIso(b.desde) || !esIso(b.hasta) || b.hasta < b.desde) return c.json({ error: "desde y hasta (aaaa-mm-dd) son requeridos" }, 400);
+    const total = diasEntre(b.desde, b.hasta) + 1;
+    if (total > 1100) return c.json({ error: "Rango máximo: 3 años" }, 400);
+    const valores = Array.from({ length: total }, (_, i) => {
+      const fecha = sumarDias(b.desde, i);
+      return { fecha, valor: udiMock(fecha), fuente: "MOCK" };
+    });
+    // Nunca pisa valores oficiales.
+    await sql`INSERT INTO "EFINANCIANET_DB"."J_UDIS" ${sql(valores)} ON CONFLICT (fecha) DO NOTHING`;
+    return c.json({ ok: true, generados: valores.length, aviso: "UDI simulada: sólo para desarrollo." });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── Simulador de Cierre Diario (EOD) ───────────────────────────────────────
+
+const LOCK_EOD = "devengo-normativo:eod";
+
+/** Candado de conciliación: auxiliar de cartera vs. mayor, al centavo. */
+async function conciliarSaldos(db: any): Promise<Conciliacion> {
+  const [aux] = await db`
+    SELECT COALESCE(SUM(interes_devengado_no_cobrado - interes_exigible), 0)::text AS interes,
+           COALESCE(SUM(comision_diferida_neta - comision_amortizada_acum), 0)::text AS comision,
+           COALESCE(SUM(capital_exigible + interes_exigible), 0)::text AS exigible
+    FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"`;
+  const [iva] = await db`
+    SELECT COALESCE(SUM(iva_devengado_no_cobrado), 0)::text AS iva
+    FROM "EFINANCIANET_DB"."J_BOLSA_IVA" WHERE concepto = 'INTERES'`;
+  // Sólo pólizas nacidas del auxiliar: otras pólizas del sistema no entran al candado.
+  const gl = await db`
+    SELECT d.gl_account,
+           COALESCE(SUM(d.debit_amount), 0)::text  AS debe,
+           COALESCE(SUM(d.credit_amount), 0)::text AS haber
+    FROM "EFINANCIANET_DB"."J_GL_JOURNAL_DETALLE" d
+    WHERE d.gl_account IN ${db(CUENTAS_CONCILIACION)}
+      AND d.journal_id IN (SELECT DISTINCT journal_id FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" WHERE journal_id IS NOT NULL)
+    GROUP BY d.gl_account`;
+  return conciliar(
+    { interesDevengado: n(aux.interes), comisionDiferida: n(aux.comision), ivaPorTrasladar: n(iva.iva), carteraExigible: n(aux.exigible) },
+    gl.map((g: any) => ({ gl_account: g.gl_account, debe: n(g.debe), haber: n(g.haber) })),
+  );
+}
+
+/** Pólizas (encabezado + partidas) por id, para el visor. Lee `data` sólo de esas filas. */
+async function leerPolizas(ids: string[]) {
+  if (!ids.length) return [];
+  const enc = await sql`
+    SELECT id::text, journal_date::text AS fecha, event_code, currency, status,
+           total_debit::float8 AS total_debit, total_credit::float8 AS total_credit,
+           data->>'folio' AS folio, data->'agrupacion'->>'etapa' AS etapa,
+           data->'agrupacion'->>'producto_id' AS producto_id
+    FROM "EFINANCIANET_DB"."J_GL_JOURNAL_ENCABEZADO"
+    WHERE id IN ${sql(ids)}`;
+  const det = await sql`
+    SELECT journal_id::text, gl_account, descripcion,
+           COALESCE(debit_amount, 0)::float8 AS cargo, COALESCE(credit_amount, 0)::float8 AS abono
+    FROM "EFINANCIANET_DB"."J_GL_JOURNAL_DETALLE"
+    WHERE journal_id IN ${sql(ids)}`;
+  return enc
+    .map((e: any) => ({ ...e, partidas: det.filter((d: any) => d.journal_id === e.id) }))
+    .sort((a: any, b: any) => String(a.folio ?? "").localeCompare(String(b.folio ?? "")));
+}
+
+async function leerFechaOperativa(db: any, bloquear = false): Promise<string | null> {
+  const [fo] = bloquear
+    ? await db`SELECT fecha FROM "EFINANCIANET_DB"."J_FECHA_OPERATIVA" WHERE id = 1 FOR UPDATE`
+    : await db`SELECT fecha FROM "EFINANCIANET_DB"."J_FECHA_OPERATIVA" WHERE id = 1`;
+  return fo ? iso(fo.fecha) : null;
+}
+
+/**
+ * Créditos en observación de pago sostenido con su avance (contador / requeridos).
+ * Los requeridos salen del producto: se lee UNA fila de J_PRODUCTOS por producto.
+ */
+async function creditosEnObservacion() {
+  const filas = await sql`
+    SELECT p.credito_id::text AS credito_id, p.producto_id::text AS producto_id,
+           p.contador_pago_sostenido AS contador, p.fecha_cambio_etapa::text AS fecha_etapa3, c.no_cuenta
+    FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" p
+    LEFT JOIN "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" c ON c.id = p.credito_id
+    WHERE p.estatus = 'ACTIVO' AND p.sub_estatus_cartera = 'OBSERVACION_PAGO_SOSTENIDO'
+    ORDER BY p.contador_pago_sostenido DESC, p.credito_id
+    LIMIT 100`;
+  const cache = new Map<string, ParametrosCarteraProducto>();
+  const requeridos = new Map<string, number | null>();
+  for (const pid of new Set<string>(filas.map((f: any) => String(f.producto_id)))) {
+    try { requeridos.set(pid, (await parametrosCartera(sql, pid, cache)).num_pagos_sostenidos_requeridos); }
+    catch { requeridos.set(pid, null); }   // parámetros inválidos: se muestra sin meta
+  }
+  return filas.map((f: any) => ({
+    credito_id: f.credito_id, no_cuenta: f.no_cuenta ?? null, fecha_etapa3: f.fecha_etapa3,
+    contador: Number(f.contador || 0), requeridos: requeridos.get(String(f.producto_id)) ?? null,
+  }));
+}
+
+app.get(`${P}/eod/estado`, async (c) => {
+  try {
+    const fecha = await leerFechaOperativa(sql);
+    const [udi] = fecha
+      ? await sql`SELECT valor::float8 AS valor, fuente FROM "EFINANCIANET_DB"."J_UDIS" WHERE fecha = ${fecha}::date`
+      : [];
+    const [ultimo] = await sql`
+      SELECT id::text, fecha_operativa::text, fecha_siguiente::text, estatus, udi_valor::float8 AS udi_valor, udi_fuente,
+             creditos_procesados, interes_nominal::float8 AS interes_nominal,
+             interes_cuentas_orden::float8 AS interes_cuentas_orden,
+             amortizacion_comision::float8 AS amortizacion_comision, iva_devengado::float8 AS iva_devengado,
+             iva_cuentas_orden::float8 AS iva_cuentas_orden, traspasos_e3, journal_ids::text[] AS journal_ids,
+             alertas_e3, exigibles, conciliacion, ejecutado_at, revertido_at
+      FROM "EFINANCIANET_DB"."J_EOD_CIERRE"
+      WHERE estatus = 'EJECUTADO' ORDER BY fecha_operativa DESC LIMIT 1`;
+    const historial = await sql`
+      SELECT id::text, fecha_operativa::text, estatus, creditos_procesados, traspasos_e3, ejecutado_at, revertido_at
+      FROM "EFINANCIANET_DB"."J_EOD_CIERRE" ORDER BY ejecutado_at DESC LIMIT 10`;
+    const [cont] = await sql`
+      SELECT (SELECT COUNT(*)::int FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE estatus = 'ACTIVO') AS creditos_activos,
+             (SELECT COUNT(*)::int FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" WHERE journal_id IS NULL) AS renglones_sin_poliza`;
+    return c.json({
+      fecha_operativa: fecha,
+      udi: udi ?? null,
+      ultimo_cierre: ultimo ?? null,
+      observacion: await creditosEnObservacion(),
+      polizas: ultimo ? await leerPolizas(ultimo.journal_ids ?? []) : [],
+      conciliacion: await conciliarSaldos(sql),
+      historial,
+      ...cont,
+    });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+app.post(`${P}/eod/fecha-operativa`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const fecha = String(b.fecha || "");
+    if (!esIso(fecha)) return c.json({ error: "fecha (aaaa-mm-dd) es requerida" }, 400);
+    await sql.begin(async (tx: any) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${LOCK_EOD}))`;
+      // No se puede regresar antes de un cierre vigente: primero se revierte.
+      const [ult] = await tx`
+        SELECT MAX(fecha_siguiente)::text AS f FROM "EFINANCIANET_DB"."J_EOD_CIERRE" WHERE estatus = 'EJECUTADO'`;
+      if (ult?.f && fecha < ult.f) {
+        throw falla(`Hay cierres ejecutados hasta ${ult.f}: revierta los cierres antes de regresar la fecha operativa.`, 409);
+      }
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_FECHA_OPERATIVA" (id, fecha) VALUES (1, ${fecha}::date)
+        ON CONFLICT (id) DO UPDATE SET fecha = EXCLUDED.fecha, updated_at = now()`;
+    });
+    return c.json({ ok: true, fecha_operativa: fecha });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+/**
+ * Ejecuta el cierre de la fecha operativa en UNA transacción:
+ *   1. Validación (fecha, UDI del día, idempotencia)
+ *   2. Por crédito: devengo diario → cuotas exigibles → deterioro a Etapa 3 (cerrarCredito)
+ *   3. Pólizas EVT_CR_DEV_EOD / EVT_CR_EXIGIBLE / EVT_CR_TRASP_E3 / EVT_CR_DEV_E3_ORD
+ *   4. Candado de conciliación (diferencia $0.00)
+ *   5. Fecha operativa + 1
+ * Cualquier falla revierte todo: no queda un cierre a medias.
+ */
+app.post(`${P}/eod/ejecutar`, async (c) => {
+  try {
+    const b = await c.req.json().catch(() => ({}));
+    const permitirUdiMock = b.permitir_udi_mock === true;
+
+    const res = await sql.begin(async (tx: any) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${LOCK_EOD}))`;
+
+      // 1. Validación
+      const fecha = await leerFechaOperativa(tx, true);
+      if (!fecha) throw falla("No hay fecha operativa: inicialícela antes del primer cierre.", 409);
+      if (b.fecha && b.fecha !== fecha) {
+        throw falla(`La fecha operativa actual es ${fecha}, no ${b.fecha}: actualice la pantalla.`, 409);
+      }
+      const [previo] = await tx`
+        SELECT 1 FROM "EFINANCIANET_DB"."J_EOD_CIERRE" WHERE fecha_operativa = ${fecha}::date AND estatus = 'EJECUTADO'`;
+      if (previo) throw falla(`El cierre del ${fecha} ya se ejecutó.`, 409);
+      const [udi] = await tx`
+        SELECT valor::float8 AS valor, fuente FROM "EFINANCIANET_DB"."J_UDIS" WHERE fecha = ${fecha}::date`;
+      if (!udi) throw falla(`No hay valor de UDI para ${fecha}: cárguelo antes del cierre.`, 422);
+      if (udi.fuente === "MOCK" && !permitirUdiMock) {
+        throw falla(`La UDI del ${fecha} es simulada (MOCK): habilite "Permitir UDI simulada" para usarla.`, 422);
+      }
+
+      const [cierre] = await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_EOD_CIERRE" (fecha_operativa, udi_valor, udi_fuente)
+        VALUES (${fecha}::date, ${udi.valor}, ${udi.fuente}) RETURNING id::text`;
+      const cierreId: string = cierre.id;
+
+      // Foto de lo que el cierre modifica, para poder revertirlo.
+      await tx`
+        INSERT INTO "EFINANCIANET_DB"."J_EOD_SNAPSHOT"
+          (cierre_id, credito_id, etapa, dias_mora, fecha_cambio_etapa, comision_amortizada_acum,
+           interes_devengado_no_cobrado, ultima_fecha_devengo, iva_devengado_no_cobrado, iva_cuentas_orden,
+           sub_estatus_cartera, dias_mora_maximo, contador_pago_sostenido, interes_cuentas_orden, cuotas,
+           capital_exigible, interes_exigible)
+        SELECT ${cierreId}::uuid, p.credito_id, p.etapa, p.dias_mora, p.fecha_cambio_etapa, p.comision_amortizada_acum,
+               p.interes_devengado_no_cobrado, p.ultima_fecha_devengo, b.iva_devengado_no_cobrado, b.iva_cuentas_orden,
+               p.sub_estatus_cartera, p.dias_mora_maximo, p.contador_pago_sostenido, p.interes_cuentas_orden,
+               -- El EOD sólo modifica cuotas no pagadas (índice parcial ix_amortizaciones_pendientes).
+               (SELECT jsonb_agg(jsonb_build_object('numero', a.numero, 'estatus_cuota', a.estatus_cuota,
+                                                    'dias_atraso_cuota', a.dias_atraso_cuota, 'iva', a.iva))
+                FROM "EFINANCIANET_DB"."J_CREDITO_AMORTIZACIONES" a
+                WHERE a.credito_id = p.credito_id AND a.estatus_cuota <> 'PAGADA'),
+               p.capital_exigible, p.interes_exigible
+        FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" p
+        LEFT JOIN "EFINANCIANET_DB"."J_BOLSA_IVA" b ON b.credito_id = p.credito_id AND b.concepto = 'INTERES'
+        WHERE p.estatus = 'ACTIVO' AND (p.ultima_fecha_devengo IS NULL OR p.ultima_fecha_devengo < ${fecha}::date)`;
+
+      // 2. Proceso operativo
+      const params = await tx`
+        SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+        WHERE estatus = 'ACTIVO' AND (ultima_fecha_devengo IS NULL OR ultima_fecha_devengo < ${fecha}::date)
+        ORDER BY credito_id`;
+      const resultados: ResultadoCredito[] = [];
+      const productos = new Map<string, ParametrosCarteraProducto>();
+      for (const p of params) {
+        try {
+          resultados.push(await cerrarCredito(tx, p, fecha, permitirUdiMock, cierreId, productos));
+        } catch (e: any) {
+          throw falla(`Crédito ${p.credito_id}: ${e?.message ?? e}`, e?.name === "DevengoError" ? 422 : (e?.status || 500));
+        }
+      }
+      const resumen = resumirCierre(resultados);
+
+      // 3. Proceso contable: una póliza por Fecha + Producto + Moneda + Etapa + Evento.
+      const grupos = await tx`
+        SELECT DISTINCT fecha_operativa, producto_id, moneda, etapa, evento_codigo
+        FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE"
+        WHERE eod_cierre_id = ${cierreId}::uuid AND journal_id IS NULL
+        ORDER BY fecha_operativa, evento_codigo, producto_id, moneda, etapa`;
+      const cache = new Map<string, any[]>();
+      const journalIds: string[] = [];
+      for (const g of grupos) {
+        const motor = await motorContableProducto(tx, String(g.producto_id), cache);
+        const folio = folioEod(fecha, journalIds.length + 1);
+        const r = await contabilizarGrupo(tx, g as GrupoPendiente, motor, { cierreId }, { folio, eod_cierre_id: cierreId });
+        if (r) journalIds.push(r.journal_id);
+      }
+
+      // 4. Candado de conciliación
+      const conciliacion = await conciliarSaldos(tx);
+      if (!conciliacion.cuadra) {
+        const [pend] = await tx`
+          SELECT COUNT(*)::int AS n FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" WHERE journal_id IS NULL`;
+        const pista = pend.n > 0
+          ? ` Hay ${pend.n} renglones del auxiliar sin póliza (eventos en línea): contabilícelos con /polizas/contabilizar.`
+          : "";
+        throw Object.assign(
+          falla(`Candado de conciliación: el auxiliar difiere de contabilidad por ${conciliacion.diferenciaTotal}. Se revirtió el cierre.${pista}`, 422),
+          { detalle: { conciliacion } },
+        );
+      }
+
+      // 5. Avance de fecha
+      const siguiente = sumarDias(fecha, 1);
+      const nombres = resumen.traspasosE3.length
+        ? await tx`SELECT id::text, no_cuenta FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES"
+                   WHERE id IN ${tx(resumen.traspasosE3.map(t => t.credito_id))}`
+        : [];
+      const alertas = resumen.traspasosE3.map(t => ({
+        ...t, no_cuenta: nombres.find((x: any) => x.id === t.credito_id)?.no_cuenta ?? null,
+      }));
+      // Cuotas que hoy pasaron a exigible, con el número de cuenta del contrato.
+      const idsExig = [...new Set(resumen.exigibles.detalle.map(d => d.credito_id))];
+      const cuentasExig = idsExig.length
+        ? await tx`SELECT id::text, no_cuenta FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id IN ${tx(idsExig)}`
+        : [];
+      const exigiblesVista = {
+        ...resumen.exigibles,
+        detalle: resumen.exigibles.detalle.map(d => ({
+          ...d, no_cuenta: cuentasExig.find((x: any) => x.id === d.credito_id)?.no_cuenta ?? null,
+        })),
+      };
+      await tx`UPDATE "EFINANCIANET_DB"."J_FECHA_OPERATIVA" SET fecha = ${siguiente}::date, updated_at = now() WHERE id = 1`;
+      await tx`
+        UPDATE "EFINANCIANET_DB"."J_EOD_CIERRE"
+        SET fecha_siguiente = ${siguiente}::date,
+            creditos_procesados = ${resumen.creditosProcesados},
+            interes_nominal = ${resumen.interesNominal},
+            interes_cuentas_orden = ${resumen.interesCuentasOrden},
+            amortizacion_comision = ${resumen.amortizacionComision},
+            iva_devengado = ${resumen.ivaDevengado},
+            iva_cuentas_orden = ${resumen.ivaCuentasOrden},
+            traspasos_e3 = ${alertas.length},
+            journal_ids = ${tx.array(journalIds)}::uuid[],
+            alertas_e3 = ${tx.json(alertas)},
+            exigibles = ${tx.json(exigiblesVista)},
+            conciliacion = ${tx.json(conciliacion)}
+        WHERE id = ${cierreId}::uuid`;
+
+      return { cierre_id: cierreId, fecha_operativa: fecha, fecha_siguiente: siguiente, udi, resumen, alertas_e3: alertas, exigibles: exigiblesVista, journalIds, conciliacion };
+    });
+
+    return c.json({ ok: true, ...res, polizas: await leerPolizas(res.journalIds) });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+/**
+ * Revierte el último cierre vigente: borra sus pólizas, auxiliar, devengos y
+ * movimientos de bolsa, restaura los saldos de la foto y regresa la fecha.
+ * Para pruebas: no procede si después del cierre hubo operaciones en línea.
+ */
+app.post(`${P}/eod/revertir`, async (c) => {
+  try {
+    const res = await sql.begin(async (tx: any) => {
+      await tx`SELECT pg_advisory_xact_lock(hashtext(${LOCK_EOD}))`;
+      const fecha = await leerFechaOperativa(tx, true);
+      const [ci] = await tx`
+        SELECT id::text, fecha_operativa::text, fecha_siguiente::text, journal_ids::text[] AS journal_ids, ejecutado_at
+        FROM "EFINANCIANET_DB"."J_EOD_CIERRE"
+        WHERE estatus = 'EJECUTADO' ORDER BY fecha_operativa DESC LIMIT 1 FOR UPDATE`;
+      if (!ci) throw falla("No hay cierres vigentes que revertir.", 404);
+      if (ci.fecha_siguiente !== fecha) {
+        throw falla(`La fecha operativa (${fecha}) ya no es la que dejó el último cierre (${ci.fecha_siguiente}).`, 409);
+      }
+      const [enLinea] = await tx`
+        SELECT COUNT(*)::int AS n FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE"
+        WHERE eod_cierre_id IS NULL AND created_at > ${ci.ejecutado_at}`;
+      if (enLinea.n > 0) {
+        throw falla(`Después del cierre hubo ${enLinea.n} movimientos en línea (originación, pago o prepago): revertir los borraría del saldo.`, 409);
+      }
+
+      const ids: string[] = ci.journal_ids ?? [];
+      if (ids.length) {
+        await tx`DELETE FROM "EFINANCIANET_DB"."J_GL_JOURNAL_DETALLE" WHERE journal_id IN ${tx(ids)}`;
+        await tx`DELETE FROM "EFINANCIANET_DB"."J_GL_JOURNAL_ENCABEZADO" WHERE id IN ${tx(ids)}`;
+      }
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" WHERE eod_cierre_id = ${ci.id}::uuid`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_DEVENGO_DIARIO"    WHERE eod_cierre_id = ${ci.id}::uuid`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_BOLSA_IVA_MOV"     WHERE eod_cierre_id = ${ci.id}::uuid`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA" WHERE eod_cierre_id = ${ci.id}::uuid`;
+      const restaurados = await tx`
+        UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" p
+        SET etapa = s.etapa, dias_mora = s.dias_mora, fecha_cambio_etapa = s.fecha_cambio_etapa,
+            comision_amortizada_acum = s.comision_amortizada_acum,
+            interes_devengado_no_cobrado = s.interes_devengado_no_cobrado,
+            ultima_fecha_devengo = s.ultima_fecha_devengo,
+            sub_estatus_cartera = COALESCE(s.sub_estatus_cartera, p.sub_estatus_cartera),
+            dias_mora_maximo = COALESCE(s.dias_mora_maximo, p.dias_mora_maximo),
+            contador_pago_sostenido = COALESCE(s.contador_pago_sostenido, p.contador_pago_sostenido),
+            interes_cuentas_orden = COALESCE(s.interes_cuentas_orden, p.interes_cuentas_orden),
+            capital_exigible = COALESCE(s.capital_exigible, p.capital_exigible),
+            interes_exigible = COALESCE(s.interes_exigible, p.interes_exigible),
+            updated_at = now()
+        FROM "EFINANCIANET_DB"."J_EOD_SNAPSHOT" s
+        WHERE s.cierre_id = ${ci.id}::uuid AND p.credito_id = s.credito_id
+        RETURNING p.credito_id`;
+      await tx`
+        UPDATE "EFINANCIANET_DB"."J_BOLSA_IVA" b
+        SET iva_devengado_no_cobrado = s.iva_devengado_no_cobrado, iva_cuentas_orden = s.iva_cuentas_orden, updated_at = now()
+        FROM "EFINANCIANET_DB"."J_EOD_SNAPSHOT" s
+        WHERE s.cierre_id = ${ci.id}::uuid AND b.credito_id = s.credito_id AND b.concepto = 'INTERES'
+          AND s.iva_devengado_no_cobrado IS NOT NULL`;
+      await tx`
+        UPDATE "EFINANCIANET_DB"."J_CREDITO_AMORTIZACIONES" a
+        SET estatus_cuota = c.estatus_cuota, dias_atraso_cuota = c.dias_atraso_cuota, iva = c.iva, updated_at = now()
+        FROM "EFINANCIANET_DB"."J_EOD_SNAPSHOT" s
+        CROSS JOIN LATERAL jsonb_to_recordset(s.cuotas) AS c(numero int, estatus_cuota text, dias_atraso_cuota int, iva numeric)
+        WHERE s.cierre_id = ${ci.id}::uuid AND s.cuotas IS NOT NULL
+          AND a.credito_id = s.credito_id AND a.numero = c.numero`;
+      await tx`DELETE FROM "EFINANCIANET_DB"."J_EOD_SNAPSHOT" WHERE cierre_id = ${ci.id}::uuid`;
+      await tx`UPDATE "EFINANCIANET_DB"."J_FECHA_OPERATIVA" SET fecha = ${ci.fecha_operativa}::date, updated_at = now() WHERE id = 1`;
+      await tx`UPDATE "EFINANCIANET_DB"."J_EOD_CIERRE" SET estatus = 'REVERTIDO', revertido_at = now() WHERE id = ${ci.id}::uuid`;
+
+      const conciliacion = await conciliarSaldos(tx);
+      return {
+        cierre_id: ci.id, fecha_operativa: ci.fecha_operativa,
+        polizas_eliminadas: ids.length, creditos_restaurados: restaurados.length, conciliacion,
+      };
+    });
+    return c.json({ ok: true, ...res });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+Deno.serve(app.fetch);
