@@ -84,13 +84,17 @@ export function CierreDiarioModule() {
   }, [vista]);
   return (
     <div>
-      <div className="px-6 pt-4 flex gap-1 border-b border-gray-200">
-        {VISTAS.map(v => (
-          <button key={v.id} onClick={() => setVista(v.id)}
-            className={`px-4 py-2 text-sm -mb-px border-b-2 ${vista === v.id ? 'border-[color:var(--theme-primary)] text-gray-900 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
-            {v.nombre}
-          </button>
-        ))}
+      <div className="bg-primary-theme border-b border-gray-400">
+        <div className="flex items-center overflow-x-auto">
+          {VISTAS.map(v => (
+            <button key={v.id} onClick={() => setVista(v.id)}
+              className={`px-4 py-2 text-xs whitespace-nowrap border-r border-gray-500/30 ${
+                vista === v.id ? 'bg-secondary-theme text-white font-medium' : 'text-white/90 hover:bg-[color:var(--theme-primary-hover)]'
+              }`}>
+              {v.nombre}
+            </button>
+          ))}
+        </div>
       </div>
       {vista === 'EOD' && <SimuladorEOD />}
       {vista === 'ORIGINACION' && <div className="p-6"><OriginacionDevengo fechaOperativa={fechaOperativa} /></div>}

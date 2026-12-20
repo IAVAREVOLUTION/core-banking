@@ -190,7 +190,7 @@ export function OriginacionDevengo({ fechaOperativa }: { fechaOperativa: string 
 
       <div className="border border-gray-200 rounded-lg bg-white overflow-x-auto">
         <table className="w-full text-xs">
-          <thead className="bg-gray-50 text-gray-500 text-left">
+          <thead className="bg-[color:var(--theme-secondary)] text-white text-left font-medium">
             <tr>
               <th className="px-3 py-2 w-8" />
               <th className="px-3 py-2">Cuenta</th><th className="px-3 py-2">Solicitud</th>
@@ -298,8 +298,8 @@ function DetallePropuesta({ id, fechaOperativa, onOriginada }: { id: string; fec
         {r.solicitud.periodicidad && <> · {r.solicitud.periodicidad}</>}
         {r.ya_originado && <span className="ml-2 text-emerald-700">Ya originada ({r.estatus_devengo})</span>}
       </div>
-      {r.errores.map((e, i) => <div key={i} className="text-red-700">✕ {e}</div>)}
-      {r.advertencias.map((a, i) => <div key={i} className="text-amber-700">⚠ {a}</div>)}
+      {r.errores.map((e, i) => <div key={i} className="text-red-700"><strong>Error:</strong> {e}</div>)}
+      {r.advertencias.map((a, i) => <div key={i} className="text-amber-700"><strong>Aviso:</strong> {a}</div>)}
 
       {p && (
         <>
@@ -337,7 +337,7 @@ function DetallePropuesta({ id, fechaOperativa, onOriginada }: { id: string; fec
           </div>
           {verCalendario && (
             <table className="text-xs bg-white border border-gray-200 rounded">
-              <thead className="text-gray-500"><tr><th className="px-2 py-1">#</th><th className="px-2 py-1">Fecha</th><th className="px-2 py-1 text-right">Capital</th><th className="px-2 py-1 text-right">Interés (solicitud)</th></tr></thead>
+              <thead className="bg-[color:var(--theme-secondary)] text-white"><tr><th className="px-2 py-1">#</th><th className="px-2 py-1">Fecha</th><th className="px-2 py-1 text-right">Capital</th><th className="px-2 py-1 text-right">Interés (solicitud)</th></tr></thead>
               <tbody>{cal.map(f => (
                 <tr key={f.numero} className="border-t border-gray-100 font-mono">
                   <td className="px-2 py-0.5">{f.numero}</td><td className="px-2 py-0.5">{f.fechaPago}</td>
@@ -425,7 +425,7 @@ function PagosCarteraPendientes({ onCambio }: { onCambio: () => void }) {
         </button>
       </div>
       <table className="w-full text-xs">
-        <thead className="text-gray-500 text-left">
+        <thead className="bg-[color:var(--theme-secondary)] text-white text-left font-medium">
           <tr>
             <th className="px-3 py-1.5">Cuenta</th><th className="px-3 py-1.5">Referencia</th><th className="px-3 py-1.5">Fecha de pago</th>
             <th className="px-3 py-1.5 text-right">Capital + interés + IVA</th><th className="px-3 py-1.5">Motivo</th><th className="px-3 py-1.5" />
@@ -485,7 +485,7 @@ export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
       <PagosCarteraPendientes onCambio={cargar} />
       <div className="border border-gray-200 rounded-lg bg-white overflow-x-auto">
         <table className="w-full text-xs">
-          <thead className="bg-gray-50 text-gray-500 text-left">
+          <thead className="bg-[color:var(--theme-secondary)] text-white text-left font-medium">
             <tr>
               <th className="px-3 py-2">Cuenta</th><th className="px-3 py-2">Producto</th><th className="px-3 py-2">Estado</th>
               <th className="px-3 py-2 text-right">Saldo capital</th><th className="px-3 py-2">Fecha valor</th>
@@ -554,8 +554,8 @@ export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
 function Modal({ titulo, children, onCerrar }: { titulo: string; children: React.ReactNode; onCerrar: () => void }) {
   return (
     <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4" onClick={onCerrar}>
-      <div className="bg-white rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
-        <div className="px-5 py-3 border-b border-gray-100 font-semibold text-gray-900">{titulo}</div>
+      <div className="bg-white rounded-lg border border-gray-300 w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+        <div className="px-5 py-3 border-l-4 border-primary-theme border-b border-gray-200 text-xs font-medium uppercase text-gray-800">{titulo}</div>
         <div className="px-5 py-4 space-y-3 text-sm">{children}</div>
       </div>
     </div>
