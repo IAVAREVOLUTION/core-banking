@@ -1,8 +1,12 @@
 import { describe, it, expect } from 'vitest';
-import seedSql from '../../../supabase/migrations/20261217000100_seed_eventos_contables_credito.sql?raw';
+import seedBase from '../../../supabase/migrations/20261217000100_seed_eventos_contables_credito.sql?raw';
+import seedEtapa2 from '../../../supabase/migrations/20261217000500_etapa2_bullet_reestructura.sql?raw';
+
+/** El catálogo se siembra en dos migraciones: la base y la de Etapa 2. */
+const seedSql = `${seedBase}\n${seedEtapa2}`;
 import {
   agruparRenglones, CMP, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, fusionarMotorContable,
-  movimientosDevengo, movimientosOriginacion, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosPrepagoE3,
+  movimientosCambioEtapa2, movimientosDevengo, movimientosOriginacion, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosPrepagoE3,
   movimientosRehabilitacion, movimientosTraspasoE3,
   payloadPoliza, PLANTILLA, plantillaMotorContable,
   type CatalogosContables, type Movimiento, type PartidaPoliza, type RenglonAuxiliar,
@@ -216,5 +220,39 @@ describe('Motor Contable del producto', () => {
     expect(r).toHaveLength(motor.length + 1);
     expect(r[0]).toBe(ajena);
     expect(r.some(x => x.debito?.cuenta_gl === '9999')).toBe(false);
+  });
+});
+
+describe('Etapa 2: sustitución de cuentas en construirPoliza', () => {
+  const cuentas = catalogos.cuentas;
+  const grupoEtapa = (movs: Movimiento[], etapa: number) => agruparRenglones(renglones(movs, { etapa }))[0];
+  const devengo = movimientosDevengo({ destino: 'BALANCE', interesNominal: 100, amortizacionComision: 10, ivaInteres: 16 });
+
+  it('un grupo de Etapa 2 usa las cuentas de Etapa 2; uno de Etapa 1 no cambia', () => {
+    const e2 = construirPoliza(grupoEtapa(devengo, 2), motor, cuentas);
+    expect(e2.ok).toBe(true);
+    expect(saldos(e2.partidas)).toEqual({ [CTA.INT_DEV_E2]: 100, [CTA.INGRESO_INTERESES]: -110, [CTA.COMISION_ANTICIPADA_E2]: 10, [CTA.DEUDORES_IVA_E2]: 16, [CTA.IVA_POR_TRASLADAR]: -16 });
+    const e1 = construirPoliza(grupoEtapa(devengo, 1), motor, cuentas);
+    expect(Object.keys(saldos(e1.partidas))).toContain(CTA.INT_DEV_E1);
+  });
+
+  it('sin las cuentas de Etapa 2 en el catálogo la póliza falla (no se contabiliza en Etapa 1)', () => {
+    const p = construirPoliza(grupoEtapa(devengo, 2), motor, []);
+    expect(p.ok).toBe(false);
+    expect(p.error).toMatch(/cuentas de Etapa 2: .*1302-02/);
+  });
+
+  it('EVT_CR_TRASP_E2 / EVT_CR_REGRESO_E2_E1 nombran ambas etapas y son inversos', () => {
+    const x = { capital: 50_000, capitalExigible: 1_000, interesDevengado: 800, interesExigible: 300, ivaDevengado: 128, comisionPendiente: 900 };
+    const ida = saldos(construirPoliza(grupoEtapa(movimientosCambioEtapa2(EVT.TRASP_E2, x), 1), motor, cuentas).partidas);
+    expect(ida).toEqual({
+      [CTA.CARTERA_E2]: 49_000, [CTA.CARTERA_E1]: -49_000,
+      [CTA.CARTERA_EXIGIBLE_E2]: 1_300, [CTA.CARTERA_EXIGIBLE_E1]: -1_300,
+      [CTA.INT_DEV_E2]: 500, [CTA.INT_DEV_E1]: -500,
+      [CTA.DEUDORES_IVA_E2]: 128, [CTA.DEUDORES_IVA_E1]: -128,
+      [CTA.COMISION_ANTICIPADA_E1]: 900, [CTA.COMISION_ANTICIPADA_E2]: -900,
+    });
+    const vuelta = saldos(construirPoliza(grupoEtapa(movimientosCambioEtapa2(EVT.REGRESO_E2_E1, x), 2), motor, cuentas).partidas);
+    for (const [cta, v] of Object.entries(ida)) expect(vuelta[cta]).toBe(-v);
   });
 });

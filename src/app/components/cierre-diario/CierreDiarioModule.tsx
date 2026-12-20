@@ -9,16 +9,15 @@
  */
 import { useCallback, useEffect, useState, type ReactNode } from 'react';
 import { toast } from '@/app/lib/notificaciones';
-import { projectId, publicAnonKey } from '/utils/supabase/info';
+import { llamar, Spinner } from './devengoApi';
+import { OriginacionDevengo, OperacionesCredito } from './CarteraDevengo';
 import {
   CUENTA_IVA_POR_TRASLADAR, CUENTAS_IVA, fechaLarga, moneda, ordenarPartidas, partesDescripcion,
-  progresoPagoSostenido, semaforo, sumasIguales, textoCriterioE3,
-  type ConciliacionVista, type ExigiblesVista, type ObservacionVista, type PolizaVista,
-  type ReinicioVista, type RehabilitacionVista,
+  numeroEtapa, progresoPagoSostenido, semaforo, sumasIguales, textoCriterioE3,
+  type ConciliacionVista, type EtiquetaVista, type ExigiblesVista, type ObservacionVista, type PolizaVista,
+  type ReinicioVista, type RehabilitacionVista, type TraspasoE2Vista,
 } from '@/app/lib/cierreDiarioVista';
 
-const API = `https://${projectId}.supabase.co/functions/v1/devengo-normativo`;
-const HDR = { 'Content-Type': 'application/json', Authorization: `Bearer ${publicAnonKey}` };
 
 interface Cierre {
   id: string;
@@ -36,7 +35,10 @@ interface Cierre {
   alertas_e3: {
     credito_id: string; no_cuenta: string | null; dias_mora: number; etapa_anterior: number;
     criterio?: string | null; cuotas_vencidas?: number | null;
+    dias_mora_principal?: number | null; dias_mora_intereses?: number | null; etiquetas?: EtiquetaVista[];
   }[];
+  traspasos_e2?: number;
+  alertas_e2?: TraspasoE2Vista[] | null;
   exigibles: ExigiblesVista | null;
 }
 
@@ -46,7 +48,7 @@ interface Estado {
   ultimo_cierre: Cierre | null;
   polizas: PolizaVista[];
   conciliacion: ConciliacionVista | null;
-  historial: { id: string; fecha_operativa: string; estatus: string; creditos_procesados: number; traspasos_e3: number }[];
+  historial: { id: string; fecha_operativa: string; estatus: string; creditos_procesados: number; traspasos_e3: number; traspasos_e2?: number }[];
   observacion: ObservacionVista[];
   rehabilitaciones: RehabilitacionVista[];
   reinicios: ReinicioVista[];
@@ -57,6 +59,8 @@ interface Estado {
 const EVENTO_NOMBRE: Record<string, string> = {
   EVT_CR_DEV_EOD: 'Devengo diario (balance)',
   EVT_CR_EXIGIBLE: 'Cuotas a cartera vigente exigible',
+  EVT_CR_TRASP_E2: 'Traspaso a Etapa 2',
+  EVT_CR_REGRESO_E2_E1: 'Normalización Etapa 2 → 1',
   EVT_CR_TRASP_E3: 'Traspaso a Etapa 3',
   EVT_CR_REHAB_E1: 'Rehabilitación a Etapa 1',
   EVT_CR_PAGO_E3: 'Cobro en Etapa 3',
@@ -64,22 +68,38 @@ const EVENTO_NOMBRE: Record<string, string> = {
   EVT_CR_DEV_E3_ORD: 'Devengo Etapa 3 (cuentas de orden)',
 };
 
-async function llamar<T>(ruta: string, body?: unknown): Promise<T> {
-  const res = await fetch(`${API}${ruta}`, body === undefined
-    ? { headers: HDR }
-    : { method: 'POST', headers: HDR, body: JSON.stringify(body) });
-  const j = await res.json().catch(() => ({}));
-  if (!res.ok) throw Object.assign(new Error(j.error || `HTTP ${res.status}`), { payload: j });
-  return j as T;
-}
-
-const Spinner = ({ className = 'h-3.5 w-3.5' }: { className?: string }) => (
-  <svg className={`animate-spin ${className}`} viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2">
-    <circle cx="6" cy="6" r="5" strokeOpacity="0.25" /><path d="M6 1a5 5 0 0 1 5 5" strokeLinecap="round" />
-  </svg>
-);
+type Vista = 'EOD' | 'ORIGINACION' | 'OPERACIONES';
+const VISTAS: { id: Vista; nombre: string }[] = [
+  { id: 'EOD', nombre: 'Cierre diario (EOD)' },
+  { id: 'ORIGINACION', nombre: 'Originación en devengo' },
+  { id: 'OPERACIONES', nombre: 'Operaciones de crédito' },
+];
 
 export function CierreDiarioModule() {
+  const [vista, setVista] = useState<Vista>('EOD');
+  const [fechaOperativa, setFechaOperativa] = useState<string | null>(null);
+  useEffect(() => {
+    if (vista === 'EOD') return;
+    llamar<{ fecha_operativa: string | null }>('/eod/estado').then(e => setFechaOperativa(e.fecha_operativa)).catch(() => {});
+  }, [vista]);
+  return (
+    <div>
+      <div className="px-6 pt-4 flex gap-1 border-b border-gray-200">
+        {VISTAS.map(v => (
+          <button key={v.id} onClick={() => setVista(v.id)}
+            className={`px-4 py-2 text-sm -mb-px border-b-2 ${vista === v.id ? 'border-[color:var(--theme-primary)] text-gray-900 font-semibold' : 'border-transparent text-gray-500 hover:text-gray-700'}`}>
+            {v.nombre}
+          </button>
+        ))}
+      </div>
+      {vista === 'EOD' && <SimuladorEOD />}
+      {vista === 'ORIGINACION' && <div className="p-6"><OriginacionDevengo fechaOperativa={fechaOperativa} /></div>}
+      {vista === 'OPERACIONES' && <div className="p-6"><OperacionesCredito /></div>}
+    </div>
+  );
+}
+
+function SimuladorEOD() {
   const [estado, setEstado] = useState<Estado | null>(null);
   const [cargando, setCargando] = useState(true);
   const [ejecutando, setEjecutando] = useState(false);
@@ -281,7 +301,8 @@ export function CierreDiarioModule() {
           <table className="w-full">
             <thead><tr className="text-gray-500 text-left">
               <th className="px-4 py-1.5 font-medium">Fecha operativa</th><th className="px-4 py-1.5 font-medium">Estatus</th>
-              <th className="px-4 py-1.5 font-medium text-right">Créditos</th><th className="px-4 py-1.5 font-medium text-right">Traspasos E3</th>
+              <th className="px-4 py-1.5 font-medium text-right">Créditos</th><th className="px-4 py-1.5 font-medium text-right">Traspasos E2</th>
+              <th className="px-4 py-1.5 font-medium text-right">Traspasos E3</th>
             </tr></thead>
             <tbody>
               {estado!.historial.map(h => (
@@ -289,6 +310,7 @@ export function CierreDiarioModule() {
                   <td className="px-4 py-1.5 font-mono">{h.fecha_operativa}</td>
                   <td className={`px-4 py-1.5 ${h.estatus === 'REVERTIDO' ? 'text-gray-400' : 'text-emerald-700'}`}>{h.estatus}</td>
                   <td className="px-4 py-1.5 text-right">{h.creditos_procesados}</td>
+                  <td className="px-4 py-1.5 text-right">{h.traspasos_e2 ?? 0}</td>
                   <td className="px-4 py-1.5 text-right">{h.traspasos_e3}</td>
                 </tr>
               ))}
@@ -306,8 +328,8 @@ export function CierreDiarioModule() {
               <h4 className="text-sm font-bold text-white">Revertir cierre del {cierre.fecha_operativa}</h4>
             </div>
             <div className="p-5 text-sm text-gray-700 space-y-2">
-              <p>Se eliminarán las pólizas, el auxiliar y los devengos del cierre; se restaurarán los saldos, las bolsas de IVA, el estatus de las cuotas, las etapas y los contadores de pago sostenido, y la fecha operativa regresará a <strong className="font-mono">{cierre.fecha_operativa}</strong>.</p>
-              <p className="text-xs text-gray-500">Uso exclusivo de pruebas. No procede si hubo originaciones, pagos o prepagos después del cierre.</p>
+              <p>Se eliminarán las pólizas, el auxiliar y los devengos del cierre; se restaurarán los saldos, las bolsas de IVA, el estatus de las cuotas, las etapas (incluidas las migraciones a Etapa 2 y 3) y los contadores de pago sostenido, y la fecha operativa regresará a <strong className="font-mono">{cierre.fecha_operativa}</strong>.</p>
+              <p className="text-xs text-gray-500">Uso exclusivo de pruebas. No procede si hubo originaciones, pagos, prepagos o reestructuras después del cierre.</p>
             </div>
             <div className="px-5 py-3 border-t border-gray-100 flex justify-end gap-2">
               <button onClick={() => setConfirmarReverso(false)} disabled={revirtiendo}
@@ -388,12 +410,32 @@ function TituloSeccion({ children }: { children: ReactNode }) {
 
 const MAX_FILAS = 6;
 
+const ETIQUETA_ESTILO: Record<EtiquetaVista, string> = {
+  BULLET: 'border-violet-300 bg-violet-50 text-violet-800',
+  REESTRUCTURADO: 'border-orange-300 bg-orange-50 text-orange-800',
+};
+
+/** [BULLET] / [REESTRUCTURADO] junto al número de cuenta. */
+function Etiquetas({ valores }: { valores?: EtiquetaVista[] | null }) {
+  if (!valores?.length) return null;
+  return (
+    <>
+      {valores.map(v => (
+        <span key={v} className={`ml-1.5 inline-block rounded border px-1 py-px text-[10px] font-semibold tracking-wide ${ETIQUETA_ESTILO[v] ?? 'border-gray-300 bg-gray-50 text-gray-700'}`}>
+          [{v}]
+        </span>
+      ))}
+    </>
+  );
+}
+
 function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
   cierre: Cierre | null; observacion: ObservacionVista[];
   rehabilitaciones: RehabilitacionVista[]; reinicios: ReinicioVista[];
 }) {
   const exig = cierre?.exigibles ?? null;
   const alertas = cierre?.alertas_e3 ?? [];
+  const alertasE2 = cierre?.alertas_e2 ?? [];
   return (
     <section className="border border-gray-200 rounded-lg bg-white h-full">
       <header className="px-4 py-2.5 border-b border-gray-100 bg-[color:var(--theme-secondary)] rounded-t-lg">
@@ -456,6 +498,26 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
               )}
             </div>
 
+            {/* Traspasos a Etapa 2 (incremento significativo de riesgo) */}
+            <div>
+              <TituloSeccion>Migraron hoy a Etapa 2 ({alertasE2.length})</TituloSeccion>
+              {alertasE2.length ? (
+                <ul className="space-y-1">
+                  {alertasE2.map(a => (
+                    <li key={a.credito_id} className="flex items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs">
+                      <span className="font-medium text-amber-900">{a.no_cuenta || a.credito_id.slice(0, 8)}<Etiquetas valores={a.etiquetas} /></span>
+                      <span className="text-amber-800 text-right">Etapa 1 → 2 · {a.dias_mora} {a.dias_mora === 1 ? 'día' : 'días'} de mora</span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="text-xs text-gray-400">Sin migraciones a Etapa 2 en este cierre.</div>
+              )}
+              {alertasE2.length > 0 && (
+                <p className="mt-1 text-[11px] text-gray-500">El devengo y la amortización siguen en resultados; los saldos se reportan en cuentas de Etapa 2.</p>
+              )}
+            </div>
+
             {/* Traspasos a Etapa 3 */}
             <div>
               <TituloSeccion>Cayeron hoy en cartera vencida — Etapa 3 ({alertas.length})</TituloSeccion>
@@ -463,7 +525,7 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
                 <ul className="space-y-1">
                   {alertas.map(a => (
                     <li key={a.credito_id} className="flex items-center justify-between gap-2 rounded border border-red-200 bg-red-50 px-3 py-1.5 text-xs">
-                      <span className="font-medium text-red-800">{a.no_cuenta || a.credito_id.slice(0, 8)}</span>
+                      <span className="font-medium text-red-800">{a.no_cuenta || a.credito_id.slice(0, 8)}<Etiquetas valores={a.etiquetas} /></span>
                       <span className="text-red-700 text-right">Etapa {a.etapa_anterior} → 3 · {textoCriterioE3(a)}</span>
                     </li>
                   ))}
@@ -487,7 +549,11 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
                 return (
                   <li key={o.credito_id} className="rounded border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="font-medium text-blue-900">{o.no_cuenta || o.credito_id.slice(0, 8)}</span>
+                      <span className="font-medium text-blue-900">
+                        {o.no_cuenta || o.credito_id.slice(0, 8)}
+                        {o.etapa ? <span className="ml-1.5 text-[11px] font-normal text-blue-700">Etapa {o.etapa}</span> : null}
+                        <Etiquetas valores={o.etiquetas} />
+                      </span>
                       <span className="font-mono font-semibold text-blue-900">{p.texto}</span>
                     </div>
                     <div className="mt-1 h-1.5 rounded bg-blue-100 overflow-hidden" role="progressbar"
@@ -511,25 +577,27 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
               <strong>{reinicios.length} {reinicios.length === 1 ? 'crédito perdió' : 'créditos perdieron'} su avance</strong> en este
               cierre por atraso:{' '}
               {reinicios.slice(0, MAX_FILAS).map(r => `${r.no_cuenta || r.credito_id.slice(0, 8)}${r.numero_cuota ? ` (cuota ${r.numero_cuota})` : ''}`).join(', ')}
-              {reinicios.length > MAX_FILAS ? ` y ${reinicios.length - MAX_FILAS} más` : ''}. Regresan a Vencida con el contador en 0.
+              {reinicios.length > MAX_FILAS ? ` y ${reinicios.length - MAX_FILAS} más` : ''}. Salen de observación con el contador en 0.
             </div>
           )}
         </div>
 
         {/* Rehabilitaciones (en línea, al completar el pago sostenido) */}
         <div>
-          <TituloSeccion>Rehabilitados a Etapa 1 recientemente</TituloSeccion>
+          <TituloSeccion>Regresaron a Etapa 1 recientemente</TituloSeccion>
           {rehabilitaciones.length ? (
             <ul className="space-y-1">
               {rehabilitaciones.slice(0, MAX_FILAS).map(r => (
                 <li key={`${r.credito_id}-${r.fecha}`} className="flex items-center justify-between rounded border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs">
                   <span className="font-medium text-emerald-900">{r.no_cuenta || r.credito_id.slice(0, 8)}</span>
-                  <span className="text-emerald-800">Etapa 3 → 1 · <span className="font-mono">{r.fecha}</span></span>
+                  <span className="text-emerald-800">
+                    Etapa {numeroEtapa(r.etapa_anterior) ?? (r.evento === 'REGRESO_ETAPA1' ? 2 : 3)} → 1 · <span className="font-mono">{r.fecha}</span>
+                  </span>
                 </li>
               ))}
             </ul>
           ) : (
-            <div className="text-xs text-gray-400">Sin rehabilitaciones.</div>
+            <div className="text-xs text-gray-400">Sin regresos a Etapa 1.</div>
           )}
         </div>
       </div>

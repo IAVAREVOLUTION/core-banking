@@ -187,9 +187,10 @@ describe('conciliar()', () => {
 });
 
 describe('resumirCierre() y folios', () => {
-  it('suma sólo créditos con días devengados y detecta traspasos a Etapa 3', () => {
+  it('suma sólo créditos con días devengados y detecta traspasos a Etapa 2 y 3', () => {
     const r = resumirCierre([
       { credito_id: 'a', dias: 1, etapa_anterior: 1, etapa: 1, interes_nominal: 10.005, amortizacion_comision: 1, iva_balance: 1.6 },
+      { credito_id: 'e', dias: 1, etapa_anterior: 1, etapa: 2, dias_mora: 30, etiquetas: ['REESTRUCTURADO'] },
       { credito_id: 'b', dias: 1, etapa_anterior: 2, etapa: 3, dias_mora: 91, interes_cuentas_orden: 5, iva_cuentas_orden: 0.8,
         criterio_e3: { criterio: 'CUOTAS_VENCIDAS', cuotas_vencidas: 3 },
         exigibles: [{ numero: 3, monto: 1_160, capital: 1_000, interes: 0, dias_atraso: 1 }] },
@@ -199,11 +200,15 @@ describe('resumirCierre() y folios', () => {
         { numero: 2, monto: 2_000.005, capital: 1_800, interes: 100, dias_atraso: 1 },
       ] },
     ]);
-    expect(r.creditosProcesados).toBe(3);
+    expect(r.creditosProcesados).toBe(4);
     expect(r.interesNominal).toBe(10.01);
     expect(r.ivaDevengado).toBe(1.6);
     expect(r.ivaCuentasOrden).toBe(0.8);
-    expect(r.traspasosE3).toEqual([{ credito_id: 'b', dias_mora: 91, etapa_anterior: 2, criterio: 'CUOTAS_VENCIDAS', cuotas_vencidas: 3 }]);
+    expect(r.traspasosE3).toEqual([{
+      credito_id: 'b', dias_mora: 91, etapa_anterior: 2, criterio: 'CUOTAS_VENCIDAS', cuotas_vencidas: 3,
+      dias_mora_principal: null, dias_mora_intereses: null, etiquetas: [],
+    }]);
+    expect(r.traspasosE2).toEqual([{ credito_id: 'e', dias_mora: 30, etiquetas: ['REESTRUCTURADO'] }]);
     // Cuotas que pasaron a exigible: total por cuota y por contrato, detalle del mayor monto al menor.
     expect(r.exigibles).toMatchObject({ cuotas: 3, contratos: 2, monto: 3_660.01 });
     expect(r.exigibles.detalle.map(d => `${d.credito_id}-${d.numero}`)).toEqual(['d-2', 'b-3', 'd-1']);

@@ -1,0 +1,596 @@
+/**
+ * CarteraDevengo.tsx — Originación de cuentas reales en el módulo de devengo y
+ * operaciones sobre los créditos ya originados.
+ *
+ * Backend: Edge Function devengo-normativo.
+ *   GET  /originacion/candidatos        cuentas de productos con Motor Contable EVT_CR_*
+ *   GET  /originacion/propuesta/:id     propuesta leída de la solicitud (calendario, tasa, comisión)
+ *   POST /originar                      alta en el módulo (plan efectivo, cuotas, póliza de originación)
+ *   POST /udis/mock                     UDIs simuladas para créditos de consumo (interés real)
+ *   GET  /creditos                      créditos originados con lo exigible a su fecha valor
+ *   POST /pago-ordinario | /prepago | /reestructurar
+ */
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { toast } from '@/app/lib/notificaciones';
+import { moneda } from '@/app/lib/cierreDiarioVista';
+import { llamar, Spinner } from './devengoApi';
+
+type TipoCartera = 'CONSUMO' | 'COMERCIAL' | 'VIVIENDA';
+type Convencion = 'ACT/360' | 'ACT/365' | '30/360';
+
+interface Producto { id: string; nombre: string }
+interface Candidato {
+  credito_id: string; no_cuenta: string | null; no_sol: string | null; producto_id: string;
+  monto_aut: number; estatus_cuen: string | null; estatus_cart: string | null;
+  fecha_disper: string | null; originado: boolean; estatus_devengo: string | null;
+}
+interface Propuesta {
+  credito_id: string; producto_id: string | null; principal: number; tasa_nominal_anual: number;
+  convencion: Convencion; fecha_desembolso: string; tipo_cartera: TipoCartera; comision_apertura: number;
+  moneda: string; calendario: { numero: number; fechaPago: string; capital: number; interes: number | null }[];
+}
+interface RespuestaPropuesta {
+  propuesta: Propuesta | null; errores: string[]; advertencias: string[];
+  solicitud: { no_sol: string | null; cliente: string | null; tipo_persona: string | null; periodicidad: string | null };
+  ya_originado: boolean; estatus_devengo: string | null;
+}
+
+const BTN = 'px-3 py-1.5 text-xs font-medium rounded disabled:opacity-40';
+const BTN_PRIMARIO = `${BTN} bg-[color:var(--theme-primary)] text-white hover:bg-[color:var(--theme-primary-hover)]`;
+const BTN_SECUNDARIO = `${BTN} border border-gray-300 text-gray-700 bg-white hover:bg-gray-50`;
+const INPUT = 'border border-gray-300 rounded px-2 py-1 text-sm';
+
+/** aaaa-mm-dd ± días. */
+function sumarDias(f: string, d: number): string {
+  const x = new Date(`${f}T00:00:00Z`);
+  x.setUTCDate(x.getUTCDate() + d);
+  return x.toISOString().slice(0, 10);
+}
+
+/** aaaa-mm-dd + n meses, con el día acotado al fin de mes. */
+export function sumarMeses(f: string, n: number): string {
+  const [a, m, d] = f.split('-').map(Number);
+  const total = a * 12 + (m - 1) + n;
+  const anio = Math.floor(total / 12), mes = total % 12;
+  const ultimo = new Date(Date.UTC(anio, mes + 1, 0)).getUTCDate();
+  return `${anio}-${String(mes + 1).padStart(2, '0')}-${String(Math.min(d, ultimo)).padStart(2, '0')}`;
+}
+
+/** Calendario de capital igual en `n` cuotas mensuales; el residuo de centavos va en la última. */
+export function calendarioCapitalIgual(saldo: number, n: number, primera: string) {
+  const cuota = Math.floor((saldo / n) * 100) / 100;
+  return Array.from({ length: n }, (_, i) => ({
+    fecha_vencimiento: sumarMeses(primera, i),
+    capital: i === n - 1 ? Math.round((saldo - cuota * (n - 1)) * 100) / 100 : cuota,
+  }));
+}
+
+/** Cuerpo de POST /originar a partir de la propuesta (los campos editables ya aplicados). */
+function cuerpoOriginar(p: Propuesta) {
+  return {
+    credito_id: p.credito_id, producto_id: p.producto_id, tipo_cartera: p.tipo_cartera,
+    convencion: p.convencion, fecha_desembolso: p.fecha_desembolso, principal: p.principal,
+    comision_apertura: p.comision_apertura, tasa_nominal_anual: p.tasa_nominal_anual, moneda: p.moneda,
+    calendario: p.calendario.map(c => ({
+      numero: c.numero, fechaPago: c.fechaPago, capital: c.capital, ...(c.interes != null ? { interes: c.interes } : {}),
+    })),
+  };
+}
+
+/** Origina y, si es consumo (IVA sobre interés real), carga UDIs simuladas desde el desembolso − 10 días. */
+async function originar(p: Propuesta, hastaUdi: string | null) {
+  await llamar('/originar', cuerpoOriginar(p));
+  if (p.tipo_cartera === 'CONSUMO') {
+    const desde = sumarDias(p.fecha_desembolso, -10);
+    const hasta = hastaUdi && hastaUdi > p.fecha_desembolso ? hastaUdi : p.fecha_desembolso;
+    await llamar('/udis/mock', { desde, hasta });
+  }
+}
+
+// ═══ Originación ═══════════════════════════════════════════════════════════
+
+export function OriginacionDevengo({ fechaOperativa }: { fechaOperativa: string | null }) {
+  const [productos, setProductos] = useState<Producto[]>([]);
+  const [cuentas, setCuentas] = useState<Candidato[]>([]);
+  const [filtro, setFiltro] = useState('');
+  const [verOriginadas, setVerOriginadas] = useState(false);
+  const [cargando, setCargando] = useState(true);
+  const [abierta, setAbierta] = useState<string | null>(null);
+  const [marcadas, setMarcadas] = useState<Set<string>>(new Set());
+  const [lote, setLote] = useState<{ cuenta: string; ok: boolean; mensaje: string }[] | null>(null);
+  const [procesando, setProcesando] = useState(false);
+
+  const cargar = useCallback(async () => {
+    setCargando(true);
+    try {
+      const r = await llamar<{ productos: Producto[]; cuentas: Candidato[] }>(
+        `/originacion/candidatos${filtro ? `?producto_id=${filtro}` : ''}`);
+      setProductos(r.productos);
+      setCuentas(r.cuentas);
+    } catch (e: any) {
+      toast.error('No se pudieron leer las cuentas', { description: e.message });
+    } finally {
+      setCargando(false);
+    }
+  }, [filtro]);
+
+  useEffect(() => { cargar(); }, [cargar]);
+
+  const nombreProducto = useMemo(() => new Map(productos.map(p => [p.id, p.nombre])), [productos]);
+  const visibles = cuentas.filter(c => verOriginadas || !c.originado);
+
+  const alternar = (id: string) => setMarcadas(s => {
+    const n = new Set(s);
+    if (n.has(id)) n.delete(id); else n.add(id);
+    return n;
+  });
+
+  /** Lote secuencial: sólo cuentas cuya propuesta no tiene errores y que no están originadas. */
+  const originarLote = async () => {
+    setProcesando(true);
+    const res: { cuenta: string; ok: boolean; mensaje: string }[] = [];
+    for (const id of marcadas) {
+      const etiqueta = cuentas.find(c => c.credito_id === id)?.no_cuenta ?? id.slice(0, 8);
+      try {
+        const r = await llamar<RespuestaPropuesta>(`/originacion/propuesta/${id}`);
+        if (r.ya_originado) { res.push({ cuenta: etiqueta, ok: false, mensaje: 'Ya originada' }); continue; }
+        if (!r.propuesta || r.errores.length) {
+          res.push({ cuenta: etiqueta, ok: false, mensaje: r.errores.join(' · ') || 'Sin propuesta' });
+          continue;
+        }
+        await originar(r.propuesta, fechaOperativa);
+        res.push({ cuenta: etiqueta, ok: true, mensaje: `${moneda(r.propuesta.principal)} · ${r.propuesta.calendario.length} cuotas` });
+      } catch (e: any) {
+        res.push({ cuenta: etiqueta, ok: false, mensaje: e.message });
+      }
+      setLote([...res]);
+    }
+    setLote(res);
+    setMarcadas(new Set());
+    setProcesando(false);
+    const ok = res.filter(r => r.ok).length;
+    toast.success(`Lote terminado: ${ok} de ${res.length} originadas`);
+    cargar();
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-3">
+        <select value={filtro} onChange={e => setFiltro(e.target.value)} className={INPUT} aria-label="Producto">
+          <option value="">Todos los productos con Motor Contable de devengo</option>
+          {productos.map(p => <option key={p.id} value={p.id}>{p.nombre}</option>)}
+        </select>
+        <label className="flex items-center gap-1.5 text-xs text-gray-600">
+          <input type="checkbox" checked={verOriginadas} onChange={e => setVerOriginadas(e.target.checked)} />
+          Mostrar ya originadas
+        </label>
+        <button onClick={cargar} disabled={cargando} className="text-xs text-blue-600 hover:text-blue-800 flex items-center gap-1">
+          {cargando && <Spinner className="h-3 w-3" />} Actualizar
+        </button>
+        <button onClick={originarLote} disabled={!marcadas.size || procesando} className={`${BTN_PRIMARIO} ml-auto flex items-center gap-1.5`}>
+          {procesando && <Spinner className="h-3 w-3" />} Originar seleccionadas ({marcadas.size})
+        </button>
+      </div>
+
+      {lote && (
+        <div className="border border-gray-200 rounded bg-white text-xs">
+          <div className="px-3 py-2 border-b border-gray-100 flex justify-between font-semibold text-gray-700">
+            Resultado del lote <button onClick={() => setLote(null)} className="text-gray-400 hover:text-gray-600">Cerrar</button>
+          </div>
+          {lote.map((r, i) => (
+            <div key={i} className={`px-3 py-1 flex gap-3 ${r.ok ? 'text-emerald-700' : 'text-red-700'}`}>
+              <span className="font-mono w-32">{r.cuenta}</span><span>{r.ok ? 'Originada' : 'No originada'}</span>
+              <span className="text-gray-600">{r.mensaje}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="border border-gray-200 rounded-lg bg-white overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-gray-50 text-gray-500 text-left">
+            <tr>
+              <th className="px-3 py-2 w-8" />
+              <th className="px-3 py-2">Cuenta</th><th className="px-3 py-2">Solicitud</th>
+              <th className="px-3 py-2">Producto</th><th className="px-3 py-2 text-right">Monto autorizado</th>
+              <th className="px-3 py-2">Estatus cuenta</th><th className="px-3 py-2">Devengo</th><th className="px-3 py-2" />
+            </tr>
+          </thead>
+          <tbody>
+            {visibles.length === 0 && (
+              <tr><td colSpan={8} className="px-3 py-6 text-center text-gray-400">
+                {cargando ? 'Cargando…' : 'No hay cuentas pendientes de originar.'}
+              </td></tr>
+            )}
+            {visibles.map(c => (
+              <FilaCandidato key={c.credito_id} c={c} producto={nombreProducto.get(c.producto_id) ?? '—'}
+                marcada={marcadas.has(c.credito_id)} onMarcar={() => alternar(c.credito_id)}
+                abierta={abierta === c.credito_id}
+                onAbrir={() => setAbierta(abierta === c.credito_id ? null : c.credito_id)}
+                fechaOperativa={fechaOperativa}
+                onOriginada={() => { setAbierta(null); cargar(); }} />
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function FilaCandidato({ c, producto, marcada, onMarcar, abierta, onAbrir, fechaOperativa, onOriginada }: {
+  c: Candidato; producto: string; marcada: boolean; onMarcar: () => void; abierta: boolean; onAbrir: () => void;
+  fechaOperativa: string | null; onOriginada: () => void;
+}) {
+  return (
+    <>
+      <tr className="border-t border-gray-100 hover:bg-gray-50">
+        <td className="px-3 py-1.5">
+          {!c.originado && <input type="checkbox" checked={marcada} onChange={onMarcar} aria-label={`Seleccionar ${c.no_cuenta}`} />}
+        </td>
+        <td className="px-3 py-1.5 font-mono">{c.no_cuenta ?? '—'}</td>
+        <td className="px-3 py-1.5 font-mono">{c.no_sol ?? '—'}</td>
+        <td className="px-3 py-1.5">{producto}</td>
+        <td className="px-3 py-1.5 text-right font-mono">{moneda(c.monto_aut)}</td>
+        <td className="px-3 py-1.5">{c.estatus_cuen ?? '—'}</td>
+        <td className="px-3 py-1.5">
+          {c.originado
+            ? <span className="px-1.5 py-0.5 rounded border border-emerald-300 bg-emerald-50 text-emerald-700">{c.estatus_devengo}</span>
+            : <span className="text-gray-400">Sin originar</span>}
+        </td>
+        <td className="px-3 py-1.5 text-right">
+          <button onClick={onAbrir} className="text-blue-600 hover:underline">{abierta ? 'Cerrar' : 'Revisar'}</button>
+        </td>
+      </tr>
+      {abierta && (
+        <tr><td colSpan={8} className="bg-gray-50 px-4 py-3 border-t border-gray-100">
+          <DetallePropuesta id={c.credito_id} fechaOperativa={fechaOperativa} onOriginada={onOriginada} />
+        </td></tr>
+      )}
+    </>
+  );
+}
+
+function DetallePropuesta({ id, fechaOperativa, onOriginada }: { id: string; fechaOperativa: string | null; onOriginada: () => void }) {
+  const [r, setR] = useState<RespuestaPropuesta | null>(null);
+  const [p, setP] = useState<Propuesta | null>(null);
+  const [tasaPct, setTasaPct] = useState('');
+  const [enviando, setEnviando] = useState(false);
+  const [verCalendario, setVerCalendario] = useState(false);
+
+  useEffect(() => {
+    llamar<RespuestaPropuesta>(`/originacion/propuesta/${id}`)
+      .then(x => {
+        setR(x);
+        setP(x.propuesta);
+        if (x.propuesta) setTasaPct(String(+(x.propuesta.tasa_nominal_anual * 100).toFixed(6)));
+      })
+      .catch(e => toast.error('No se pudo leer la solicitud', { description: e.message }));
+  }, [id]);
+
+  if (!r) return <div className="flex items-center gap-2 text-xs text-gray-500"><Spinner /> Leyendo la solicitud…</div>;
+
+  const enviar = async () => {
+    if (!p) return;
+    const tasa = Number(tasaPct) / 100;
+    if (!(tasa > 0)) { toast.error('Capture una tasa anual mayor a cero'); return; }
+    setEnviando(true);
+    try {
+      await originar({ ...p, tasa_nominal_anual: tasa }, fechaOperativa);
+      toast.success('Crédito originado en devengo', {
+        description: p.tipo_cartera === 'CONSUMO' ? 'Se cargaron UDIs simuladas para el IVA sobre interés real' : undefined,
+      });
+      onOriginada();
+    } catch (e: any) {
+      toast.error('No se pudo originar', { description: e.message });
+    } finally {
+      setEnviando(false);
+    }
+  };
+
+  const cal = p?.calendario ?? [];
+  return (
+    <div className="space-y-2 text-xs">
+      <div className="text-gray-600">
+        <strong>{r.solicitud.cliente ?? 'Cliente sin nombre'}</strong>
+        {r.solicitud.tipo_persona && <> · Persona {r.solicitud.tipo_persona}</>}
+        {r.solicitud.periodicidad && <> · {r.solicitud.periodicidad}</>}
+        {r.ya_originado && <span className="ml-2 text-emerald-700">Ya originada ({r.estatus_devengo})</span>}
+      </div>
+      {r.errores.map((e, i) => <div key={i} className="text-red-700">✕ {e}</div>)}
+      {r.advertencias.map((a, i) => <div key={i} className="text-amber-700">⚠ {a}</div>)}
+
+      {p && (
+        <>
+          <div className="flex flex-wrap gap-4 items-end">
+            <Campo etiqueta="Principal (Σ capital)"><span className="font-mono text-sm">{moneda(p.principal)} {p.moneda}</span></Campo>
+            <Campo etiqueta="Fecha de desembolso">
+              <input type="date" value={p.fecha_desembolso} className={INPUT}
+                onChange={e => setP({ ...p, fecha_desembolso: e.target.value })} />
+            </Campo>
+            <Campo etiqueta="Tipo de cartera">
+              <select value={p.tipo_cartera} className={INPUT} onChange={e => setP({ ...p, tipo_cartera: e.target.value as TipoCartera })}>
+                <option value="CONSUMO">Consumo (IVA s/ interés real)</option>
+                <option value="COMERCIAL">Comercial (IVA s/ interés nominal)</option>
+                <option value="VIVIENDA">Vivienda (exento)</option>
+              </select>
+            </Campo>
+            <Campo etiqueta="Tasa anual (%)">
+              <input value={tasaPct} onChange={e => setTasaPct(e.target.value)} className={`${INPUT} w-24 font-mono`} inputMode="decimal" />
+            </Campo>
+            <Campo etiqueta="Convención">
+              <select value={p.convencion} className={INPUT} onChange={e => setP({ ...p, convencion: e.target.value as Convencion })}>
+                <option>ACT/360</option><option>ACT/365</option><option>30/360</option>
+              </select>
+            </Campo>
+            <Campo etiqueta="Comisión por apertura">
+              <input type="number" min={0} step="0.01" value={p.comision_apertura} className={`${INPUT} w-28 font-mono`}
+                onChange={e => setP({ ...p, comision_apertura: Number(e.target.value) || 0 })} />
+            </Campo>
+          </div>
+          <div className="text-gray-600">
+            {cal.length} cuotas · primera {cal[0]?.fechaPago} · última {cal[cal.length - 1]?.fechaPago}
+            <button onClick={() => setVerCalendario(v => !v)} className="ml-2 text-blue-600 hover:underline">
+              {verCalendario ? 'Ocultar calendario' : 'Ver calendario'}
+            </button>
+          </div>
+          {verCalendario && (
+            <table className="text-xs bg-white border border-gray-200 rounded">
+              <thead className="text-gray-500"><tr><th className="px-2 py-1">#</th><th className="px-2 py-1">Fecha</th><th className="px-2 py-1 text-right">Capital</th><th className="px-2 py-1 text-right">Interés (solicitud)</th></tr></thead>
+              <tbody>{cal.map(f => (
+                <tr key={f.numero} className="border-t border-gray-100 font-mono">
+                  <td className="px-2 py-0.5">{f.numero}</td><td className="px-2 py-0.5">{f.fechaPago}</td>
+                  <td className="px-2 py-0.5 text-right">{moneda(f.capital)}</td>
+                  <td className="px-2 py-0.5 text-right">{f.interes != null ? moneda(f.interes) : '—'}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          )}
+          {!r.ya_originado && (
+            <button onClick={enviar} disabled={enviando || r.errores.length > 0} className={`${BTN_PRIMARIO} flex items-center gap-1.5`}>
+              {enviando && <Spinner className="h-3 w-3" />} Originar en devengo
+            </button>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+const Campo = ({ etiqueta, children }: { etiqueta: string; children: React.ReactNode }) => (
+  <label className="flex flex-col gap-0.5">
+    <span className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">{etiqueta}</span>
+    {children}
+  </label>
+);
+
+// ═══ Operaciones ═══════════════════════════════════════════════════════════
+
+interface Credito {
+  credito_id: string; no_cuenta: string | null; producto: string | null; estatus: string; etapa: number;
+  sub_estatus_cartera: string | null; contador_pago_sostenido: number | null; requeridos: number | null;
+  dias_mora_maximo: number | null; es_reestructurado: boolean; saldo_capital: number; tipo_cartera: string;
+  moneda: string; fecha_valor: string; cuotas_pendientes: number; etiquetas: string[];
+  exigible: { cuotas: number[]; capital: number; interes: number; iva: number; total: number };
+  siguiente: { numero: number; fecha_vencimiento: string; total: number } | null;
+}
+
+type Accion = { tipo: 'PAGO' | 'PREPAGO' | 'REESTRUCTURA'; credito: Credito };
+
+export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
+  const [creditos, setCreditos] = useState<Credito[]>([]);
+  const [cargando, setCargando] = useState(true);
+  const [accion, setAccion] = useState<Accion | null>(null);
+
+  const cargar = useCallback(async () => {
+    setCargando(true);
+    try {
+      setCreditos((await llamar<{ creditos: Credito[] }>('/creditos')).creditos);
+    } catch (e: any) {
+      toast.error('No se pudieron leer los créditos', { description: e.message });
+    } finally {
+      setCargando(false);
+    }
+  }, []);
+
+  useEffect(() => { cargar(); }, [cargar]);
+
+  const terminar = () => { setAccion(null); cargar(); onCambio?.(); };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between">
+        <p className="text-xs text-gray-500">
+          Las operaciones se aplican a la <strong>fecha valor</strong> de cada crédito (su último día devengado por el EOD).
+        </p>
+        <button onClick={cargar} disabled={cargando} className="text-xs text-blue-600 hover:text-blue-800 flex items-center gap-1">
+          {cargando && <Spinner className="h-3 w-3" />} Actualizar
+        </button>
+      </div>
+      <div className="border border-gray-200 rounded-lg bg-white overflow-x-auto">
+        <table className="w-full text-xs">
+          <thead className="bg-gray-50 text-gray-500 text-left">
+            <tr>
+              <th className="px-3 py-2">Cuenta</th><th className="px-3 py-2">Producto</th><th className="px-3 py-2">Estado</th>
+              <th className="px-3 py-2 text-right">Saldo capital</th><th className="px-3 py-2">Fecha valor</th>
+              <th className="px-3 py-2 text-right">Exigible</th><th className="px-3 py-2">Siguiente cuota</th><th className="px-3 py-2" />
+            </tr>
+          </thead>
+          <tbody>
+            {creditos.length === 0 && (
+              <tr><td colSpan={8} className="px-3 py-6 text-center text-gray-400">
+                {cargando ? 'Cargando…' : 'No hay créditos originados en el módulo de devengo.'}
+              </td></tr>
+            )}
+            {creditos.map(c => {
+              const activo = c.estatus === 'ACTIVO';
+              return (
+                <tr key={c.credito_id} className="border-t border-gray-100 align-top">
+                  <td className="px-3 py-1.5 font-mono">{c.no_cuenta ?? c.credito_id.slice(0, 8)}</td>
+                  <td className="px-3 py-1.5">{c.producto ?? '—'}<div className="text-gray-400">{c.tipo_cartera}</div></td>
+                  <td className="px-3 py-1.5">
+                    <span className="font-semibold">Etapa {c.etapa}</span> · {c.estatus}
+                    {c.sub_estatus_cartera && c.sub_estatus_cartera !== 'NORMAL' && (
+                      <div className="text-gray-500">
+                        {c.sub_estatus_cartera}
+                        {c.requeridos ? ` ${c.contador_pago_sostenido ?? 0}/${c.requeridos}` : ''}
+                      </div>
+                    )}
+                    {(c.dias_mora_maximo ?? 0) > 0 && <div className="text-red-600">{c.dias_mora_maximo} días de mora</div>}
+                    <div className="flex gap-1 mt-0.5">
+                      {c.etiquetas.map(t => (
+                        <span key={t} className={`px-1 rounded border text-[11px] ${t === 'BULLET' ? 'border-violet-300 bg-violet-50 text-violet-700' : 'border-orange-300 bg-orange-50 text-orange-700'}`}>{t}</span>
+                      ))}
+                    </div>
+                  </td>
+                  <td className="px-3 py-1.5 text-right font-mono">{moneda(c.saldo_capital)}</td>
+                  <td className="px-3 py-1.5 font-mono">{c.fecha_valor}</td>
+                  <td className="px-3 py-1.5 text-right font-mono">
+                    {c.exigible.total > 0
+                      ? <span className="text-red-700">{moneda(c.exigible.total)}<div className="text-gray-400">cuotas {c.exigible.cuotas.join(', ')}</div></span>
+                      : <span className="text-gray-400">—</span>}
+                  </td>
+                  <td className="px-3 py-1.5 font-mono">
+                    {c.siguiente ? <>#{c.siguiente.numero} {c.siguiente.fecha_vencimiento}<div className="text-gray-500">{moneda(c.siguiente.total)}</div></> : '—'}
+                  </td>
+                  <td className="px-3 py-1.5">
+                    {activo && (
+                      <div className="flex flex-col gap-1 items-end">
+                        <button disabled={c.exigible.total <= 0} onClick={() => setAccion({ tipo: 'PAGO', credito: c })} className={BTN_SECUNDARIO}>Pagar exigible</button>
+                        <button onClick={() => setAccion({ tipo: 'PREPAGO', credito: c })} className={BTN_SECUNDARIO}>Liquidar (prepago)</button>
+                        <button onClick={() => setAccion({ tipo: 'REESTRUCTURA', credito: c })} className={BTN_SECUNDARIO}>Reestructurar</button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+      {accion?.tipo === 'PAGO' && <ModalPago c={accion.credito} onCerrar={() => setAccion(null)} onHecho={terminar} />}
+      {accion?.tipo === 'PREPAGO' && <ModalPrepago c={accion.credito} onCerrar={() => setAccion(null)} onHecho={terminar} />}
+      {accion?.tipo === 'REESTRUCTURA' && <ModalReestructura c={accion.credito} onCerrar={() => setAccion(null)} onHecho={terminar} />}
+    </div>
+  );
+}
+
+function Modal({ titulo, children, onCerrar }: { titulo: string; children: React.ReactNode; onCerrar: () => void }) {
+  return (
+    <div className="fixed inset-0 z-50 bg-black/30 flex items-center justify-center p-4" onClick={onCerrar}>
+      <div className="bg-white rounded-lg shadow-xl w-full max-w-lg max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
+        <div className="px-5 py-3 border-b border-gray-100 font-semibold text-gray-900">{titulo}</div>
+        <div className="px-5 py-4 space-y-3 text-sm">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+/** Ejecuta la operación con aviso y manejo de error uniforme. */
+function useOperacion(onHecho: () => void) {
+  const [enviando, setEnviando] = useState(false);
+  const ejecutar = async (ruta: string, body: unknown, exito: string) => {
+    setEnviando(true);
+    try {
+      await llamar(ruta, body);
+      toast.success(exito);
+      onHecho();
+    } catch (e: any) {
+      toast.error('La operación no se aplicó', { description: e.message });
+    } finally {
+      setEnviando(false);
+    }
+  };
+  return { enviando, ejecutar };
+}
+
+function ModalPago({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () => void; onHecho: () => void }) {
+  const [m, setM] = useState({ capital: c.exigible.capital, interes: c.exigible.interes, iva_interes: c.exigible.iva });
+  const { enviando, ejecutar } = useOperacion(onHecho);
+  const total = Math.round((m.capital + m.interes + m.iva_interes) * 100) / 100;
+  return (
+    <Modal titulo={`Pago ordinario · ${c.no_cuenta ?? ''}`} onCerrar={onCerrar}>
+      <p className="text-xs text-gray-500">Fecha valor {c.fecha_valor} · cuotas exigibles {c.exigible.cuotas.join(', ')}</p>
+      {(['capital', 'interes', 'iva_interes'] as const).map(k => (
+        <Campo key={k} etiqueta={k === 'iva_interes' ? 'IVA del interés' : k === 'interes' ? 'Interés' : 'Capital'}>
+          <input type="number" min={0} step="0.01" value={m[k]} className={`${INPUT} font-mono`}
+            onChange={e => setM({ ...m, [k]: Number(e.target.value) || 0 })} />
+        </Campo>
+      ))}
+      <div className="text-right font-mono">Total {moneda(total)}</div>
+      <div className="flex justify-end gap-2">
+        <button onClick={onCerrar} className={BTN_SECUNDARIO}>Cancelar</button>
+        <button disabled={enviando || total <= 0} className={BTN_PRIMARIO}
+          onClick={() => ejecutar('/pago-ordinario', { credito_id: c.credito_id, fecha: c.fecha_valor, ...m }, `Pago de ${moneda(total)} aplicado`)}>
+          {enviando ? 'Aplicando…' : 'Aplicar pago'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function ModalPrepago({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () => void; onHecho: () => void }) {
+  const { enviando, ejecutar } = useOperacion(onHecho);
+  return (
+    <Modal titulo={`Liquidación anticipada · ${c.no_cuenta ?? ''}`} onCerrar={onCerrar}>
+      <p>
+        Se liquidará el crédito al <strong className="font-mono">{c.fecha_valor}</strong>: capital {moneda(c.saldo_capital)} más
+        intereses e IVA devengados a esa fecha; la comisión pendiente de diferir se reconoce completa.
+      </p>
+      {c.etapa === 3 && <p className="text-xs text-amber-700">En Etapa 3 se registra EVT_CR_PREPAGO_E3 (cobro de lo controlado en cuentas de orden).</p>}
+      <div className="flex justify-end gap-2">
+        <button onClick={onCerrar} className={BTN_SECUNDARIO}>Cancelar</button>
+        <button disabled={enviando} className={BTN_PRIMARIO}
+          onClick={() => ejecutar('/prepago', { credito_id: c.credito_id, fecha: c.fecha_valor }, 'Crédito liquidado')}>
+          {enviando ? 'Liquidando…' : 'Liquidar'}
+        </button>
+      </div>
+    </Modal>
+  );
+}
+
+function ModalReestructura({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () => void; onHecho: () => void }) {
+  const [plazo, setPlazo] = useState(12);
+  const [primera, setPrimera] = useState(sumarMeses(c.fecha_valor, 1));
+  const [tasaPct, setTasaPct] = useState('');
+  const { enviando, ejecutar } = useOperacion(onHecho);
+  const calendario = plazo > 0 ? calendarioCapitalIgual(c.saldo_capital, plazo, primera) : [];
+  const valido = plazo > 0 && primera > c.fecha_valor;
+  return (
+    <Modal titulo={`Reestructura · ${c.no_cuenta ?? ''}`} onCerrar={onCerrar}>
+      <p className="text-xs text-gray-500">
+        Fecha {c.fecha_valor} · saldo {moneda(c.saldo_capital)} · Etapa {c.etapa}.
+        Las cuotas no pagadas se sustituyen; los intereses e IVA devengados se arrastran a la primera cuota nueva.
+        {c.etapa > 1 && ' El crédito conserva su etapa y entra en observación de pago sostenido.'}
+      </p>
+      <div className="flex gap-3">
+        <Campo etiqueta="Cuotas mensuales">
+          <input type="number" min={1} max={480} value={plazo} className={`${INPUT} w-24`} onChange={e => setPlazo(Math.max(0, Math.floor(Number(e.target.value))))} />
+        </Campo>
+        <Campo etiqueta="Primer vencimiento">
+          <input type="date" value={primera} className={INPUT} onChange={e => setPrimera(e.target.value)} />
+        </Campo>
+        <Campo etiqueta="Nueva tasa (%) opcional">
+          <input value={tasaPct} onChange={e => setTasaPct(e.target.value)} className={`${INPUT} w-24 font-mono`} inputMode="decimal" />
+        </Campo>
+      </div>
+      {!valido && <p className="text-xs text-red-600">El primer vencimiento debe ser posterior a {c.fecha_valor}.</p>}
+      <div className="max-h-48 overflow-y-auto border border-gray-100 rounded">
+        <table className="w-full text-xs font-mono">
+          <tbody>{calendario.map((f, i) => (
+            <tr key={i} className="border-t border-gray-50"><td className="px-2">{i + 1}</td><td className="px-2">{f.fecha_vencimiento}</td><td className="px-2 text-right">{moneda(f.capital)}</td></tr>
+          ))}</tbody>
+        </table>
+      </div>
+      <div className="flex justify-end gap-2">
+        <button onClick={onCerrar} className={BTN_SECUNDARIO}>Cancelar</button>
+        <button disabled={enviando || !valido} className={BTN_PRIMARIO}
+          onClick={() => ejecutar('/reestructurar', {
+            credito_id: c.credito_id, fecha: c.fecha_valor, calendario,
+            ...(Number(tasaPct) > 0 ? { tasa_nominal_anual: Number(tasaPct) / 100 } : {}),
+          }, 'Crédito reestructurado')}>
+          {enviando ? 'Reestructurando…' : 'Reestructurar'}
+        </button>
+      </div>
+    </Modal>
+  );
+}

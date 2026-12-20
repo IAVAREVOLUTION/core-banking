@@ -33,13 +33,13 @@ export interface RubroConciliacion {
 export interface Conciliacion { cuadra: boolean; diferenciaTotal: number; rubros: RubroConciliacion[] }
 
 const RUBROS: { rubro: string; cuentas: string[]; naturaleza: Naturaleza; aux: keyof SaldosAuxiliar }[] = [
-  { rubro: 'Intereses devengados no cobrados', cuentas: [CTA.INT_DEV_E1, CTA.INT_DEV_E3], naturaleza: 'DEUDORA', aux: 'interesDevengado' },
-  { rubro: 'Comisiones cobradas por anticipado (diferidas)', cuentas: [CTA.COMISION_ANTICIPADA_E1, CTA.COMISION_ANTICIPADA_E3], naturaleza: 'ACREEDORA', aux: 'comisionDiferida' },
+  { rubro: 'Intereses devengados no cobrados', cuentas: [CTA.INT_DEV_E1, CTA.INT_DEV_E2, CTA.INT_DEV_E3], naturaleza: 'DEUDORA', aux: 'interesDevengado' },
+  { rubro: 'Comisiones cobradas por anticipado (diferidas)', cuentas: [CTA.COMISION_ANTICIPADA_E1, CTA.COMISION_ANTICIPADA_E2, CTA.COMISION_ANTICIPADA_E3], naturaleza: 'ACREEDORA', aux: 'comisionDiferida' },
   { rubro: 'IVA devengado por trasladar', cuentas: [CTA.IVA_POR_TRASLADAR], naturaleza: 'ACREEDORA', aux: 'ivaPorTrasladar' },
   // Contrapartida del IVA por trasladar: también debe cuadrar con la bolsa.
-  { rubro: 'Deudores por IVA devengado', cuentas: [CTA.DEUDORES_IVA_E1, CTA.DEUDORES_IVA_E3], naturaleza: 'DEUDORA', aux: 'ivaPorTrasladar' },
+  { rubro: 'Deudores por IVA devengado', cuentas: [CTA.DEUDORES_IVA_E1, CTA.DEUDORES_IVA_E2, CTA.DEUDORES_IVA_E3], naturaleza: 'DEUDORA', aux: 'ivaPorTrasladar' },
   // EVT_CR_EXIGIBLE saca capital e interés de sus cuentas: lo exigible se concilia aparte.
-  { rubro: 'Cartera vigente exigible', cuentas: [CTA.CARTERA_EXIGIBLE_E1], naturaleza: 'DEUDORA', aux: 'carteraExigible' },
+  { rubro: 'Cartera vigente exigible', cuentas: [CTA.CARTERA_EXIGIBLE_E1, CTA.CARTERA_EXIGIBLE_E2], naturaleza: 'DEUDORA', aux: 'carteraExigible' },
 ];
 
 /** Cuentas cuyo saldo consulta el candado. */
@@ -76,8 +76,12 @@ export interface ResultadoCredito {
   /** Cuotas que hoy pasaron a exigible (saldo pendiente de cada una). */
   exigibles?: CuotaExigible[];
   /** Criterio del producto que disparó el traspaso a Etapa 3. */
-  criterio_e3?: { criterio: string; cuotas_vencidas: number };
+  criterio_e3?: { criterio: string; cuotas_vencidas: number; dias_mora_principal?: number; dias_mora_intereses?: number };
+  /** Etiquetas del crédito para el panel: BULLET (pago único) y REESTRUCTURADO. */
+  etiquetas?: EtiquetaCredito[];
 }
+
+export type EtiquetaCredito = 'BULLET' | 'REESTRUCTURADO';
 
 export interface CuotaExigible { numero: number; monto: number; capital: number; interes: number; dias_atraso: number }
 
@@ -88,7 +92,12 @@ export interface ResumenCierre {
   amortizacionComision: number;
   ivaDevengado: number;
   ivaCuentasOrden: number;
-  traspasosE3: { credito_id: string; dias_mora: number; etapa_anterior: number; criterio: string | null; cuotas_vencidas: number | null }[];
+  traspasosE3: {
+    credito_id: string; dias_mora: number; etapa_anterior: number; criterio: string | null; cuotas_vencidas: number | null;
+    dias_mora_principal: number | null; dias_mora_intereses: number | null; etiquetas: EtiquetaCredito[];
+  }[];
+  /** Créditos que hoy migraron de Etapa 1 a Etapa 2. */
+  traspasosE2: { credito_id: string; dias_mora: number; etiquetas: EtiquetaCredito[] }[];
   exigibles: ResumenExigibles;
 }
 
@@ -118,7 +127,12 @@ export function resumirCierre(res: ResultadoCredito[]): ResumenCierre {
       .map(r => ({
         credito_id: r.credito_id, dias_mora: r.dias_mora ?? 0, etapa_anterior: r.etapa_anterior ?? 1,
         criterio: r.criterio_e3?.criterio ?? null, cuotas_vencidas: r.criterio_e3?.cuotas_vencidas ?? null,
+        dias_mora_principal: r.criterio_e3?.dias_mora_principal ?? null, dias_mora_intereses: r.criterio_e3?.dias_mora_intereses ?? null,
+        etiquetas: r.etiquetas ?? [],
       })),
+    traspasosE2: procesados
+      .filter(r => (r.etapa_anterior ?? 1) === 1 && r.etapa === 2)
+      .map(r => ({ credito_id: r.credito_id, dias_mora: r.dias_mora ?? 0, etiquetas: r.etiquetas ?? [] })),
     exigibles: resumirExigibles(res),
   };
 }
@@ -134,7 +148,7 @@ function resumirExigibles(res: ResultadoCredito[]): ResumenExigibles {
 }
 
 /** Eventos que dispara el EOD (los demás son en línea). */
-export const EVENTOS_EOD: string[] = [EVT.DEV_EOD, EVT.EXIGIBLE, EVT.TRASP_E3, EVT.DEV_E3_ORD];
+export const EVENTOS_EOD: string[] = [EVT.DEV_EOD, EVT.EXIGIBLE, EVT.TRASP_E2, EVT.TRASP_E3, EVT.DEV_E3_ORD];
 
 /** Folio de la póliza n (1..) del cierre: EOD-20261217-001. */
 export const folioEod = (fecha: string, n: number) => `EOD-${fecha.split('-').join('')}-${String(n).padStart(3, '0')}`;

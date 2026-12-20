@@ -32,7 +32,7 @@ export interface PolizaVista {
 }
 
 /** Cuentas de IVA (Deudores por IVA, IVA por trasladar, trasladado cobrado, cuentas de orden). */
-export const CUENTAS_IVA = new Set(['1301-03', '1303-03', '2302-01', '2302-02', '7101-02']);
+export const CUENTAS_IVA = new Set(['1301-03', '1302-03', '1303-03', '2302-01', '2302-02', '7101-02']);
 export const CUENTA_IVA_POR_TRASLADAR = '2302-01';
 
 /** "DÉBITO | CR_IVA_INT_DEV | IVA Devengado por Trasladar" → partes. */
@@ -83,12 +83,30 @@ export interface CuotaExigibleVista {
 }
 export interface ExigiblesVista { cuotas: number; contratos: number; monto: number; detalle: CuotaExigibleVista[] }
 
+/** BULLET: producto de pago único; REESTRUCTURADO: sólo sale de Etapa 2/3 con pago sostenido. */
+export type EtiquetaVista = 'BULLET' | 'REESTRUCTURADO';
+
 export interface ObservacionVista {
   credito_id: string; no_cuenta: string | null; fecha_etapa3: string | null;
   contador: number; requeridos: number | null;
+  /** Etapa actual (2 si es un reestructurado en Etapa 2). */
+  etapa?: number; etiquetas?: EtiquetaVista[];
 }
 
-export interface RehabilitacionVista { credito_id: string; no_cuenta: string | null; fecha: string }
+/** Créditos que hoy migraron de Etapa 1 a Etapa 2. */
+export interface TraspasoE2Vista { credito_id: string; no_cuenta: string | null; dias_mora: number; etiquetas?: EtiquetaVista[] }
+
+/** Regresos a Etapa 1: rehabilitación desde Etapa 3 o normalización desde Etapa 2. */
+export interface RehabilitacionVista {
+  credito_id: string; no_cuenta: string | null; fecha: string;
+  etapa_anterior?: string | null; evento?: string | null;
+}
+
+/** "ETAPA_3" / 3 → 3 (null si no se reconoce). */
+export function numeroEtapa(v: string | number | null | undefined): number | null {
+  const m = String(v ?? '').match(/[123]/);
+  return m ? Number(m[0]) : null;
+}
 export interface ReinicioVista { credito_id: string; no_cuenta: string | null; numero_cuota: number | null }
 
 /** Avance del pago sostenido: "2 / 3 pagos", porcentaje para la barra (0–100) y cuántos faltan. */
@@ -103,8 +121,14 @@ export function progresoPagoSostenido(contador: number, requeridos: number | nul
 }
 
 /** Criterio del producto que disparó el traspaso a Etapa 3, en palabras. */
-export function textoCriterioE3(a: { criterio?: string | null; dias_mora: number; cuotas_vencidas?: number | null }): string {
-  const dias = `${a.dias_mora} ${a.dias_mora === 1 ? 'día' : 'días'} de mora`;
+export function textoCriterioE3(a: {
+  criterio?: string | null; dias_mora: number; cuotas_vencidas?: number | null;
+  dias_mora_principal?: number | null; dias_mora_intereses?: number | null;
+}): string {
+  const plural = (n: number) => `${n} ${n === 1 ? 'día' : 'días'}`;
+  const dias = `${plural(a.dias_mora)} de mora`;
+  if (a.criterio === 'MORA_PRINCIPAL') return `Pago único · ${plural(a.dias_mora_principal ?? a.dias_mora)} de mora en principal`;
+  if (a.criterio === 'MORA_INTERESES') return `Pago único · ${plural(a.dias_mora_intereses ?? a.dias_mora)} de mora en intereses`;
   const cuotas = a.cuotas_vencidas != null ? `${a.cuotas_vencidas} ${a.cuotas_vencidas === 1 ? 'cuota vencida' : 'cuotas vencidas'}` : null;
   if (a.criterio === 'CUOTAS_VENCIDAS' && cuotas) return `Umbral de cuotas · ${cuotas}`;
   if (a.criterio === 'DIAS_MORA') return `Umbral de días · ${dias}`;

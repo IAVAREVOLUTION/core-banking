@@ -87,7 +87,8 @@ describe('EOD: NORMAL → CON_EXIGIBLE → ETAPA_3', () => {
     const traspaso = eventos.find(x => x.tipo === 'TRASPASO_ETAPA3');
     expect(traspaso.fecha).toBe('2026-05-14');                  // 13-feb + 90 días
     expect(traspaso.dias_mora).toBe(90);
-    expect(eventos.find(x => x.tipo === 'CAMBIO_ETAPA' && x.a === 'ETAPA_2').fecha).toBe('2026-03-16');
+    // umbral_dias_etapa2 = 30 (default): Etapa 2 al día 30 de mora.
+    expect(eventos.find(x => x.tipo === 'CAMBIO_ETAPA' && x.a === 'ETAPA_2').fecha).toBe('2026-03-15');
     expect(e).toMatchObject({ etapa_riesgo: 'ETAPA_3', sub_estatus_cartera: 'VENCIDA', contador_pago_sostenido: 0 });
   });
 
@@ -238,5 +239,187 @@ describe('EVT_CR_REHAB_E1', () => {
     expect(cargo(CTA.CARTERA_E3)).toBe(-8_000);
     expect(cargo(CTA.COMISION_ANTICIPADA_E3)).toBe(120);
     expect(cargo(CTA.COMISION_ANTICIPADA_E1)).toBe(-120);
+  });
+});
+
+// ─── Etapa 2, pago único (bullet) y reestructuras (B-6) ─────────────────────
+
+/** Cuotas nuevas de una reestructura: mensuales desde `primera`, montos fijos. */
+const calendarioNuevo = (n: number, primera: string) => Array.from({ length: n }, (_, i) => {
+  const d = new Date(`${primera}T00:00:00Z`); d.setUTCMonth(d.getUTCMonth() + i);
+  return { fecha_vencimiento: d.toISOString().slice(0, 10), capital: 1_000, interes: 200, iva: 32 };   // 1,232
+});
+const CUOTA_NUEVA = 1_232;
+
+describe('parámetros de Etapa 2 y pago único', () => {
+  it('los umbrales de principal / intereses salen del esquema si no se capturan', () => {
+    expect(normalizarParametrosCartera({})).toMatchObject({
+      esquema_amortizacion: 'PERIODICO_CAP_INT', umbral_dias_etapa2: 30, umbral_dias_etapa3_principal: 90, umbral_dias_etapa3_intereses: 90,
+    });
+    expect(normalizarParametrosCartera({ esquema_amortizacion: 'BULLET_PAGO_UNICO' }))
+      .toMatchObject({ umbral_dias_etapa3_principal: 30, umbral_dias_etapa3_intereses: 30 });
+    expect(normalizarParametrosCartera({ esquema_amortizacion: 'PAGO_UNICO_CAP_INT_PERIODICO' }))
+      .toMatchObject({ umbral_dias_etapa3_principal: 30, umbral_dias_etapa3_intereses: 90 });
+    // Lo capturado manda sobre el default del esquema.
+    expect(normalizarParametrosCartera({ esquema_amortizacion: 'BULLET_PAGO_UNICO', umbral_dias_etapa3_intereses: 60 }))
+      .toMatchObject({ umbral_dias_etapa3_principal: 30, umbral_dias_etapa3_intereses: 60 });
+  });
+
+  it('valida el esquema y que Etapa 2 sea antes que Etapa 3', () => {
+    expect(validarParametrosCartera({ esquema_amortizacion: 'X' })).toHaveProperty('esquema_amortizacion');
+    expect(validarParametrosCartera({ umbral_dias_etapa2: 90, umbral_dias_etapa3: 90 })).toHaveProperty('umbral_dias_etapa2');
+    expect(validarParametrosCartera({ umbral_dias_etapa2: 30, umbral_dias_etapa3: 90 })).toEqual({});
+  });
+});
+
+describe('(a) tránsito Etapa 1 → Etapa 2 (día 30) → Etapa 3 (día 90)', () => {
+  it('reclasifica a Etapa 2 al día 30 de mora y a Etapa 3 al día 90', () => {
+    const { e, eventos } = eodHasta(credito(), '2026-02-13', '2026-05-14');
+    const e2 = eventos.filter(x => x.tipo === 'TRASPASO_ETAPA2');
+    expect(e2).toHaveLength(1);
+    expect(e2[0]).toMatchObject({ fecha: '2026-03-15', dias_mora: 30, umbral: 30 });   // cuota 1 vence 13-feb
+    expect(eventos.find(x => x.tipo === 'TRASPASO_ETAPA3')).toMatchObject({ fecha: '2026-05-14', dias_mora: 90, criterio: 'DIAS_MORA' });
+    expect(eventos.filter(x => x.tipo === 'CAMBIO_ETAPA').map(x => `${x.fecha} ${x.de}→${x.a}`))
+      .toEqual(['2026-03-15 ETAPA_1→ETAPA_2', '2026-05-14 ETAPA_2→ETAPA_3']);
+    expect(e.etapa_riesgo).toBe('ETAPA_3');
+  });
+
+  it('día 29 sigue en Etapa 1; el umbral es parámetro del producto', () => {
+    expect(eodHasta(credito(), '2026-02-13', '2026-03-14').e.etapa_riesgo).toBe('ETAPA_1');
+    const p45 = { ...P, umbral_dias_etapa2: 45 };
+    expect(eodHasta(credito(), '2026-02-13', '2026-03-29', p45).e.etapa_riesgo).toBe('ETAPA_1');
+    expect(eodHasta(credito(), '2026-02-13', '2026-03-30', p45).e.etapa_riesgo).toBe('ETAPA_2');
+  });
+
+  it('el EOD no regresa a Etapa 1: el regreso es en línea, al pagar y quedar al corriente', () => {
+    const { e } = eodHasta(credito(), '2026-02-13', '2026-03-20');
+    expect(e.etapa_riesgo).toBe('ETAPA_2');
+    // Paga sólo la cuota 1: la 2 (vencida 13-mar) sigue atrasada → se queda en Etapa 2.
+    const parcial = svc.aplicarPago(e, { fecha: '2026-03-20', monto: CUOTA }, P);
+    expect(parcial.estado.etapa_riesgo).toBe('ETAPA_2');
+    expect(parcial.eventos.some(x => x.tipo === 'REGRESO_ETAPA1')).toBe(false);
+    expect(svc.cierreDiario(parcial.estado, '2026-03-21', P).estado.etapa_riesgo).toBe('ETAPA_2');
+    // Liquida la cuota 2: días de mora 0 → Etapa 1.
+    const total = svc.aplicarPago(parcial.estado, { fecha: '2026-03-21', monto: CUOTA }, P);
+    expect(total.estado).toMatchObject({ etapa_riesgo: 'ETAPA_1', sub_estatus_cartera: 'NORMAL', dias_mora_maximo: 0 });
+    expect(total.eventos).toEqual([
+      { tipo: 'CAMBIO_ETAPA', de: 'ETAPA_2', a: 'ETAPA_1' },
+      { tipo: 'REGRESO_ETAPA1', motivo: 'AL_CORRIENTE' },
+    ]);
+  });
+});
+
+describe('(b) pago único / bullet: mora de principal e intereses por separado', () => {
+  /** Un solo pago de capital e intereses el 13-feb. */
+  const bullet = (): EstadoCartera => credito({
+    cuotas: [{ numero: 1, fecha_vencimiento: '2026-02-13', capital: 12_000, interes: 1_000, iva: 160,
+      monto_pagado: 0, estatus_cuota: 'PENDIENTE', dias_atraso_cuota: 0, contada_para_pago_sostenido: false }],
+  });
+  const PB = normalizarParametrosCartera({ esquema_amortizacion: 'BULLET_PAGO_UNICO' });
+
+  it('bullet: pasa directo a Etapa 3 al día 30, sin transitar por Etapa 2', () => {
+    expect(eodHasta(bullet(), '2026-02-14', '2026-03-14', PB).e.etapa_riesgo).toBe('ETAPA_1');   // día 29
+    const { e, eventos } = eodHasta(bullet(), '2026-02-14', '2026-03-15', PB);
+    expect(e.etapa_riesgo).toBe('ETAPA_3');
+    expect(eventos.some(x => x.tipo === 'TRASPASO_ETAPA2')).toBe(false);
+    expect(eventos.find(x => x.tipo === 'TRASPASO_ETAPA3')).toMatchObject({
+      fecha: '2026-03-15', criterio: 'MORA_PRINCIPAL', dias_mora_principal: 30, dias_mora_intereses: 30,
+    });
+  });
+
+  it('el mismo crédito con esquema periódico tardaría 90 días', () => {
+    const { e } = eodHasta(bullet(), '2026-02-14', '2026-03-15', P);
+    expect(e.etapa_riesgo).toBe('ETAPA_2');
+  });
+
+  /** Intereses mensuales y capital al vencimiento (13-may). */
+  const capitalAlVencimiento = (): EstadoCartera => credito({
+    cuotas: ['2026-02-13', '2026-03-13', '2026-04-13', '2026-05-13'].map((f, i) => ({
+      numero: i + 1, fecha_vencimiento: f, capital: i === 3 ? 12_000 : 0, interes: 300, iva: 48,
+      monto_pagado: 0, estatus_cuota: 'PENDIENTE' as const, dias_atraso_cuota: 0, contada_para_pago_sostenido: false,
+    })),
+  });
+  const PU = normalizarParametrosCartera({ esquema_amortizacion: 'PAGO_UNICO_CAP_INT_PERIODICO' });
+
+  it('capital al vencimiento: intereses impagos cruzan su umbral de 90 días', () => {
+    const { e, eventos } = eodHasta(capitalAlVencimiento(), '2026-02-14', '2026-05-14', PU);
+    expect(eventos.find(x => x.tipo === 'TRASPASO_ETAPA2')?.fecha).toBe('2026-03-15');
+    const t = eventos.find(x => x.tipo === 'TRASPASO_ETAPA3');
+    // Intereses (13-feb + 90) llegan el 14-may; el capital apenas tiene 1 día.
+    expect(t).toMatchObject({ fecha: '2026-05-14', criterio: 'MORA_INTERESES', dias_mora_intereses: 90, dias_mora_principal: 1 });
+    expect(e.etapa_riesgo).toBe('ETAPA_3');
+  });
+
+  it('capital al vencimiento: con intereses al corriente, el capital impago cae a Etapa 3 al día 30', () => {
+    let e = capitalAlVencimiento();
+    for (const [f, monto] of [['2026-02-13', 348], ['2026-03-13', 348], ['2026-04-13', 348], ['2026-05-13', 348]] as const) {
+      e = svc.cierreDiario(e, f, PU).estado;
+      e = svc.aplicarPago(e, { fecha: f, monto }, PU).estado;   // paga IVA + interés de la cuota
+    }
+    const { e: fin, eventos } = eodHasta(e, '2026-05-14', '2026-06-12', PU);
+    expect(eventos.find(x => x.tipo === 'TRASPASO_ETAPA3')).toMatchObject({ fecha: '2026-06-12', criterio: 'MORA_PRINCIPAL', dias_mora_principal: 30, dias_mora_intereses: 0 });
+    expect(fin.etapa_riesgo).toBe('ETAPA_3');
+  });
+});
+
+describe('(c) candado de reestructuras', () => {
+  it('reestructurado en Etapa 3: se queda en Etapa 3 hasta completar 3 pagos sostenidos', () => {
+    const r = svc.reestructurar(creditoVencido(), calendarioNuevo(6, '2026-06-13'), '2026-05-20');
+    expect(r.estado).toMatchObject({
+      etapa_riesgo: 'ETAPA_3', sub_estatus_cartera: 'OBSERVACION_PAGO_SOSTENIDO', contador_pago_sostenido: 0,
+      es_reestructurado: true, dias_mora_maximo: 0,
+    });
+    expect(r.eventos[0]).toEqual({ tipo: 'REESTRUCTURA', etapa: 'ETAPA_3', cuotas_nuevas: 6, cuotas_sustituidas: 12 });
+    // Las cuotas nuevas siguen la numeración (13…18); las viejas no liquidadas se sustituyen.
+    expect(r.estado.cuotas.map(c => c.numero)).toEqual([13, 14, 15, 16, 17, 18]);
+
+    let e = r.estado;
+    for (const [i, f] of ['2026-06-13', '2026-07-13'].entries()) {
+      e = svc.cierreDiario(e, f, P).estado;
+      const pago = svc.aplicarPago(e, { fecha: f, monto: CUOTA_NUEVA }, P);
+      e = pago.estado;
+      expect(e).toMatchObject({ etapa_riesgo: 'ETAPA_3', sub_estatus_cartera: 'OBSERVACION_PAGO_SOSTENIDO', contador_pago_sostenido: i + 1 });
+    }
+    e = svc.cierreDiario(e, '2026-08-13', P).estado;
+    const tercero = svc.aplicarPago(e, { fecha: '2026-08-13', monto: CUOTA_NUEVA }, P);
+    expect(tercero.estado).toMatchObject({ etapa_riesgo: 'ETAPA_1', sub_estatus_cartera: 'NORMAL', contador_pago_sostenido: 3 });
+    expect(tercero.eventos.map(x => x.tipo)).toEqual(['PAGO_SOSTENIDO_CONTADO', 'CAMBIO_ETAPA', 'REHABILITACION']);
+  });
+
+  it('reestructurado en Etapa 3: un atraso bajo el nuevo calendario reinicia el conteo', () => {
+    let e = svc.reestructurar(creditoVencido(), calendarioNuevo(6, '2026-06-13'), '2026-05-20').estado;
+    e = svc.aplicarPago(svc.cierreDiario(e, '2026-06-13', P).estado, { fecha: '2026-06-13', monto: CUOTA_NUEVA }, P).estado;
+    expect(e.contador_pago_sostenido).toBe(1);
+    const r = svc.cierreDiario(e, '2026-07-14', P);   // la cuota de julio no se pagó
+    expect(r.estado).toMatchObject({ etapa_riesgo: 'ETAPA_3', sub_estatus_cartera: 'VENCIDA', contador_pago_sostenido: 0 });
+  });
+
+  it('reestructurado en Etapa 2: ponerse al corriente NO lo regresa a Etapa 1; sólo el pago sostenido', () => {
+    const enE2 = eodHasta(credito(), '2026-02-13', '2026-03-20').e;
+    expect(enE2.etapa_riesgo).toBe('ETAPA_2');
+    let e = svc.reestructurar(enE2, calendarioNuevo(6, '2026-04-13'), '2026-03-20').estado;
+    expect(e).toMatchObject({ etapa_riesgo: 'ETAPA_2', sub_estatus_cartera: 'OBSERVACION_PAGO_SOSTENIDO', es_reestructurado: true });
+    const fechas = ['2026-04-13', '2026-05-13', '2026-06-13'];
+    let ultimo: ReturnType<typeof svc.aplicarPago> | null = null;
+    for (const f of fechas) {
+      e = svc.cierreDiario(e, f, P).estado;
+      expect(e.etapa_riesgo).toBe('ETAPA_2');
+      ultimo = svc.aplicarPago(e, { fecha: f, monto: CUOTA_NUEVA }, P);
+      e = ultimo.estado;
+      if (f !== fechas[2]) expect(e.etapa_riesgo).toBe('ETAPA_2');   // al corriente, pero sigue en Etapa 2
+    }
+    expect(e).toMatchObject({ etapa_riesgo: 'ETAPA_1', sub_estatus_cartera: 'NORMAL' });
+    expect(ultimo!.eventos).toContainEqual({ tipo: 'REGRESO_ETAPA1', motivo: 'PAGO_SOSTENIDO' });
+  });
+
+  it('reestructurado en Etapa 1: sigue en Etapa 1, sin observación', () => {
+    const r = svc.reestructurar(credito(), calendarioNuevo(12, '2026-03-13'), '2026-02-01');
+    expect(r.estado).toMatchObject({ etapa_riesgo: 'ETAPA_1', sub_estatus_cartera: 'NORMAL', es_reestructurado: true });
+    expect(r.eventos.map(x => x.tipo)).toEqual(['REESTRUCTURA']);
+  });
+
+  it('valida el nuevo calendario', () => {
+    expect(() => svc.reestructurar(credito(), [], '2026-02-01')).toThrow(/no tiene cuotas/);
+    expect(() => svc.reestructurar(credito(), calendarioNuevo(1, '2026-01-15'), '2026-02-01')).toThrow(/debe vencer después/);
   });
 });

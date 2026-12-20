@@ -19,6 +19,14 @@
  * Mayor (J_GL_JOURNAL_*): una póliza por Fecha operativa + Producto + Moneda +
  * Etapa + Evento, con el monto de cada componente sumado.
  *
+ * ── Etapa 2 ──────────────────────────────────────────────────────────────────
+ * La plantilla de los eventos ordinarios (devengo, exigible, cobro, prepago,
+ * traspaso a Etapa 3) se configura UNA vez con cuentas de Etapa 1. Cuando el
+ * grupo es de Etapa 2, `construirPoliza` sustituye cada cuenta de Etapa 1 por
+ * su par de Etapa 2 (CUENTA_ETAPA2): el devengo sigue en balance y resultados
+ * (B-6), pero los saldos se reportan en Etapa 2 (R04, reservas).
+ * EVT_CR_TRASP_E2 y EVT_CR_REGRESO_E2_E1 nombran ambas etapas y no se sustituyen.
+ *
  * Los códigos de cuenta son una propuesta: ajústelos al catálogo institucional
  * antes de sembrar. El resto del sistema sólo depende de los códigos de evento
  * y componente.
@@ -34,12 +42,17 @@ export const CTA = {
   INT_DEV_E1: '1301-02',
   DEUDORES_IVA_E1: '1301-03',
   CARTERA_EXIGIBLE_E1: '1301-04',
+  CARTERA_E2: '1302-01',
+  INT_DEV_E2: '1302-02',
+  DEUDORES_IVA_E2: '1302-03',
+  CARTERA_EXIGIBLE_E2: '1302-04',
   CARTERA_E3: '1303-01',
   INT_DEV_E3: '1303-02',
   DEUDORES_IVA_E3: '1303-03',
   IVA_POR_TRASLADAR: '2302-01',
   IVA_TRASLADADO_COBRADO: '2302-02',
   COMISION_ANTICIPADA_E1: '2901-01',
+  COMISION_ANTICIPADA_E2: '2901-02',
   COMISION_ANTICIPADA_E3: '2901-03',
   INGRESO_INTERESES: '5101-01',
   INGRESO_ACELERACION: '5101-02',
@@ -54,12 +67,17 @@ export const CUENTAS: CuentaSeed[] = [
   { cuenta_gl: CTA.INT_DEV_E1, nombre: 'Intereses Devengados no Cobrados Etapa 1' },
   { cuenta_gl: CTA.DEUDORES_IVA_E1, nombre: 'Deudores por IVA Devengado de Intereses Etapa 1' },
   { cuenta_gl: CTA.CARTERA_EXIGIBLE_E1, nombre: 'Cartera de Crédito Vigente Exigible Etapa 1' },
+  { cuenta_gl: CTA.CARTERA_E2, nombre: 'Cartera de Crédito Vigente por Vencer Etapa 2' },
+  { cuenta_gl: CTA.INT_DEV_E2, nombre: 'Intereses Devengados no Cobrados Etapa 2' },
+  { cuenta_gl: CTA.DEUDORES_IVA_E2, nombre: 'Deudores por IVA Devengado de Intereses Etapa 2' },
+  { cuenta_gl: CTA.CARTERA_EXIGIBLE_E2, nombre: 'Cartera de Crédito Vigente Exigible Etapa 2' },
   { cuenta_gl: CTA.CARTERA_E3, nombre: 'Cartera de Crédito Etapa 3' },
   { cuenta_gl: CTA.INT_DEV_E3, nombre: 'Intereses Devengados no Cobrados Etapa 3' },
   { cuenta_gl: CTA.DEUDORES_IVA_E3, nombre: 'Deudores por IVA Devengado de Intereses Etapa 3' },
   { cuenta_gl: CTA.IVA_POR_TRASLADAR, nombre: 'IVA Devengado por Trasladar (Pendiente de Cobro)' },
   { cuenta_gl: CTA.IVA_TRASLADADO_COBRADO, nombre: 'IVA Trasladado Cobrado (Exigible SAT)' },
   { cuenta_gl: CTA.COMISION_ANTICIPADA_E1, nombre: 'Comisiones Cobradas por Anticipado Etapa 1' },
+  { cuenta_gl: CTA.COMISION_ANTICIPADA_E2, nombre: 'Comisiones Cobradas por Anticipado Etapa 2' },
   { cuenta_gl: CTA.COMISION_ANTICIPADA_E3, nombre: 'Comisiones Cobradas por Anticipado Etapa 3' },
   { cuenta_gl: CTA.INGRESO_INTERESES, nombre: 'Ingresos por Intereses de Cartera' },
   { cuenta_gl: CTA.INGRESO_ACELERACION, nombre: 'Ingresos por Intereses - Aceleración de Comisiones' },
@@ -81,6 +99,8 @@ export const EVT = {
   PAGO_E3: 'EVT_CR_PAGO_E3',
   EXIGIBLE: 'EVT_CR_EXIGIBLE',
   PREPAGO_E3: 'EVT_CR_PREPAGO_E3',
+  TRASP_E2: 'EVT_CR_TRASP_E2',
+  REGRESO_E2_E1: 'EVT_CR_REGRESO_E2_E1',
 } as const;
 export type CodigoEvento = typeof EVT[keyof typeof EVT];
 
@@ -97,6 +117,8 @@ export const EVENTOS: EventoSeed[] = [
   { codigo: EVT.PAGO_E3, evento: 'Cobro de Crédito en Etapa 3', disparador: 'EN_LINEA' },
   { codigo: EVT.EXIGIBLE, evento: 'Traspaso de Cuota a Cartera Vigente Exigible', disparador: 'BATCH_EOD' },
   { codigo: EVT.PREPAGO_E3, evento: 'Liquidación Total en Etapa 3', disparador: 'EN_LINEA' },
+  { codigo: EVT.TRASP_E2, evento: 'Traspaso de Etapa 1 a Etapa 2 (Incremento Significativo de Riesgo)', disparador: 'BATCH_EOD' },
+  { codigo: EVT.REGRESO_E2_E1, evento: 'Normalización de Etapa 2 a Etapa 1', disparador: 'EN_LINEA' },
 ];
 
 // ─── Componentes ────────────────────────────────────────────────────────────
@@ -136,6 +158,12 @@ export const CMP = {
   INT_EXIG_COBRO: 'CR_INT_EXIG_COBRO',
   TRASP_CAPITAL_EXIG: 'CR_TRASP_CAPITAL_EXIG',
   TRASP_INT_EXIG: 'CR_TRASP_INT_EXIG',
+  E2_CAPITAL: 'CR_E2_CAPITAL',
+  E2_CAPITAL_EXIG: 'CR_E2_CAPITAL_EXIG',
+  E2_INT_DEV: 'CR_E2_INT_DEV',
+  E2_INT_EXIG: 'CR_E2_INT_EXIG',
+  E2_IVA_DEV: 'CR_E2_IVA_DEV',
+  E2_COMISION: 'CR_E2_COMISION',
 } as const;
 export type CodigoComponente = typeof CMP[keyof typeof CMP];
 
@@ -174,6 +202,12 @@ export const COMPONENTES: { codigo: CodigoComponente; nombre: string }[] = [
   { codigo: CMP.INT_EXIG_COBRO, nombre: 'Crédito - Interés exigible cobrado' },
   { codigo: CMP.TRASP_CAPITAL_EXIG, nombre: 'Crédito - Traspaso a Etapa 3: capital exigible' },
   { codigo: CMP.TRASP_INT_EXIG, nombre: 'Crédito - Traspaso a Etapa 3: interés exigible' },
+  { codigo: CMP.E2_CAPITAL, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: capital por vencer' },
+  { codigo: CMP.E2_CAPITAL_EXIG, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: capital exigible' },
+  { codigo: CMP.E2_INT_DEV, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: interés devengado' },
+  { codigo: CMP.E2_INT_EXIG, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: interés exigible' },
+  { codigo: CMP.E2_IVA_DEV, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: IVA devengado' },
+  { codigo: CMP.E2_COMISION, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: comisión diferida' },
 ];
 
 // ─── Plantilla: evento + componente → cargo / abono ─────────────────────────
@@ -254,7 +288,34 @@ export const PLANTILLA: FilaPlantilla[] = [
   f(EVT.PREPAGO_E3, CMP.INT_CTA_ORDEN_CANCEL, CTA.CO_CONTRACUENTA_E3, CTA.CO_INTERESES_E3),
   f(EVT.PREPAGO_E3, CMP.IVA_CTA_ORDEN_COBRO, CTA.BANCOS, CTA.IVA_TRASLADADO_COBRADO),
   f(EVT.PREPAGO_E3, CMP.IVA_CTA_ORDEN_CANCEL, CTA.CO_CONTRACUENTA_E3, CTA.CO_IVA_E3),
+  // 9. Traspaso a Etapa 2 (B-6): reclasifica los saldos de Etapa 1 a Etapa 2. El
+  //    devengo y la amortización siguen en balance y resultados.
+  f(EVT.TRASP_E2, CMP.E2_CAPITAL, CTA.CARTERA_E2, CTA.CARTERA_E1),
+  f(EVT.TRASP_E2, CMP.E2_CAPITAL_EXIG, CTA.CARTERA_EXIGIBLE_E2, CTA.CARTERA_EXIGIBLE_E1),
+  f(EVT.TRASP_E2, CMP.E2_INT_DEV, CTA.INT_DEV_E2, CTA.INT_DEV_E1),
+  f(EVT.TRASP_E2, CMP.E2_INT_EXIG, CTA.CARTERA_EXIGIBLE_E2, CTA.CARTERA_EXIGIBLE_E1),
+  f(EVT.TRASP_E2, CMP.E2_IVA_DEV, CTA.DEUDORES_IVA_E2, CTA.DEUDORES_IVA_E1),
+  f(EVT.TRASP_E2, CMP.E2_COMISION, CTA.COMISION_ANTICIPADA_E1, CTA.COMISION_ANTICIPADA_E2),
+  // 10. Normalización a Etapa 1 (al corriente, o pago sostenido si es reestructurado): inverso del 9.
+  f(EVT.REGRESO_E2_E1, CMP.E2_CAPITAL, CTA.CARTERA_E1, CTA.CARTERA_E2),
+  f(EVT.REGRESO_E2_E1, CMP.E2_CAPITAL_EXIG, CTA.CARTERA_EXIGIBLE_E1, CTA.CARTERA_EXIGIBLE_E2),
+  f(EVT.REGRESO_E2_E1, CMP.E2_INT_DEV, CTA.INT_DEV_E1, CTA.INT_DEV_E2),
+  f(EVT.REGRESO_E2_E1, CMP.E2_INT_EXIG, CTA.CARTERA_EXIGIBLE_E1, CTA.CARTERA_EXIGIBLE_E2),
+  f(EVT.REGRESO_E2_E1, CMP.E2_IVA_DEV, CTA.DEUDORES_IVA_E1, CTA.DEUDORES_IVA_E2),
+  f(EVT.REGRESO_E2_E1, CMP.E2_COMISION, CTA.COMISION_ANTICIPADA_E2, CTA.COMISION_ANTICIPADA_E1),
 ];
+
+/** Par de Etapa 2 de cada cuenta de Etapa 1 (ver encabezado: sustitución en grupos de Etapa 2). */
+export const CUENTA_ETAPA2: Record<string, string> = {
+  [CTA.CARTERA_E1]: CTA.CARTERA_E2,
+  [CTA.INT_DEV_E1]: CTA.INT_DEV_E2,
+  [CTA.DEUDORES_IVA_E1]: CTA.DEUDORES_IVA_E2,
+  [CTA.CARTERA_EXIGIBLE_E1]: CTA.CARTERA_EXIGIBLE_E2,
+  [CTA.COMISION_ANTICIPADA_E1]: CTA.COMISION_ANTICIPADA_E2,
+};
+
+/** Eventos cuyas cuentas de Etapa 1 se sustituyen por las de Etapa 2 si el grupo es de Etapa 2. */
+export const EVENTOS_POR_ETAPA: string[] = [EVT.DEV_EOD, EVT.EXIGIBLE, EVT.PAGO_ORD, EVT.PREPAGO, EVT.TRASP_E3];
 
 // ─── Plantilla → filas del Motor Contable del producto ─────────────────────
 
@@ -426,6 +487,27 @@ export function movimientosTraspasoE3(x: {
 }
 
 /**
+ * EVT_CR_TRASP_E2 / EVT_CR_REGRESO_E2_E1: el 100 % de los saldos de una etapa a
+ * la otra. `capital` e `interesDevengado` son totales; la parte exigible va
+ * entre las cuentas de Cartera Vigente Exigible de cada etapa.
+ */
+export function movimientosCambioEtapa2(evento: typeof EVT.TRASP_E2 | typeof EVT.REGRESO_E2_E1, x: {
+  capital: number; interesDevengado: number; ivaDevengado: number; comisionPendiente: number;
+  capitalExigible?: number; interesExigible?: number;
+}): Movimiento[] {
+  const [capital, capitalExig] = separar(x.capital, x.capitalExigible);
+  const [interes, interesExig] = separar(x.interesDevengado, x.interesExigible);
+  return movs(evento, [
+    [CMP.E2_CAPITAL, capital],
+    [CMP.E2_CAPITAL_EXIG, capitalExig],
+    [CMP.E2_INT_DEV, interes],
+    [CMP.E2_INT_EXIG, interesExig],
+    [CMP.E2_IVA_DEV, x.ivaDevengado],
+    [CMP.E2_COMISION, x.comisionPendiente],
+  ]);
+}
+
+/**
  * EVT_CR_REHAB_E1: saldos de Etapa 3 que regresan a Etapa 1 al rehabilitarse.
  * `interesOrden` / `ivaOrden`: lo devengado en cuentas de orden aún no cobrado,
  * que pasa a balance (y se cancela de orden).
@@ -546,12 +628,26 @@ export interface PolizaArmada {
  * Un monto negativo invierte el par: el cargo va al abono y viceversa
  * (ej. amortización negativa cuando los costos directos superan la comisión).
  */
-export function construirPoliza(grupo: GrupoPoliza, motorContable: any[] | null | undefined): PolizaArmada {
+export function construirPoliza(
+  grupo: GrupoPoliza, motorContable: any[] | null | undefined,
+  cuentasCatalogo: { id: string; cuenta_gl: string; nombre: string }[] = [],
+): PolizaArmada {
   const filas = (Array.isArray(motorContable) ? motorContable : [])
     .filter(r => norm(r?.evento?.codigo ?? r?.evento) === norm(grupo.evento));
   const partidas: PartidaPoliza[] = [];
   const sinConfiguracion: string[] = [];
+  const sinCuentaEtapa2 = new Set<string>();
   let totalDebito = 0, totalCredito = 0;
+
+  // Grupo de Etapa 2: cada cuenta de Etapa 1 se sustituye por su par de Etapa 2 del catálogo.
+  const sustituir = Number(grupo.etapa) === 2 && EVENTOS_POR_ETAPA.includes(grupo.evento);
+  const enEtapa = (cuenta: any) => {
+    const par = sustituir ? CUENTA_ETAPA2[String(cuenta?.cuenta_gl ?? '').trim()] : undefined;
+    if (!par) return cuenta;
+    const c = cuentasCatalogo.find(x => norm(x.cuenta_gl) === norm(par));
+    if (!c) { sinCuentaEtapa2.add(par); return cuenta; }
+    return c;
+  };
 
   for (const c of grupo.componentes) {
     const monto = r2(c.monto);
@@ -559,7 +655,8 @@ export function construirPoliza(grupo: GrupoPoliza, motorContable: any[] | null 
     const fila = filas.find(r => norm(r?.componente?.codigo) === norm(c.codigo) || norm(r?.componente?.nombre) === norm(c.codigo));
     if (!fila) { sinConfiguracion.push(c.codigo); continue; }
 
-    const [cargo, abono] = monto > 0 ? [fila.debito, fila.credito] : [fila.credito, fila.debito];
+    const [debito, credito] = [enEtapa(fila.debito), enEtapa(fila.credito)];
+    const [cargo, abono] = monto > 0 ? [debito, credito] : [credito, debito];
     const importe = Math.abs(monto).toFixed(2);
     const comp = {
       componente_id: String(fila.componente?.id || ''),
@@ -576,7 +673,9 @@ export function construirPoliza(grupo: GrupoPoliza, motorContable: any[] | null 
 
   const vacias = partidas.filter(p => !p.cuenta_contable_gl).map(p => p.componente_codigo);
   let error: string | undefined;
-  if (sinConfiguracion.length) {
+  if (sinCuentaEtapa2.size) {
+    error = `Faltan en el catálogo contable las cuentas de Etapa 2: ${[...sinCuentaEtapa2].join(', ')}. Ejecute el seed.`;
+  } else if (sinConfiguracion.length) {
     error = `Sin configuración en el Motor Contable del producto para ${grupo.evento}: ${sinConfiguracion.join(', ')}.`;
   } else if (vacias.length) {
     error = `Filas del Motor Contable sin cuenta GL: ${[...new Set(vacias)].join(', ')}.`;

@@ -3,7 +3,8 @@
  * hacen /eod/ejecutar (cerrarCredito) y /pago-ordinario en la Edge Function:
  * CarteraEstadoService decide la etapa, el devengo va a balance o a cuentas de
  * orden, el cobro en Etapa 3 usa EVT_CR_PAGO_E3 y la rehabilitación
- * EVT_CR_REHAB_E1. El candado de conciliación debe cuadrar todos los días.
+ * EVT_CR_REHAB_E1; Etapa 2 con EVT_CR_TRASP_E2 / EVT_CR_REGRESO_E2_E1 y la
+ * reestructura como /reestructurar. El candado de conciliación debe cuadrar todos los días.
  */
 import { describe, it, expect } from 'vitest';
 import {
@@ -11,7 +12,7 @@ import {
   type BolsaIva, type DatosCredito, type FilaCalendario,
 } from '../../../supabase/functions/_shared/devengoNormativo';
 import {
-  agruparRenglones, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, movimientosDevengo, movimientosExigible, movimientosOriginacion, movimientosPago, movimientosPrepagoE3,
+  agruparRenglones, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, movimientosCambioEtapa2, movimientosDevengo, movimientosExigible, movimientosOriginacion, movimientosPago, movimientosPrepagoE3,
   movimientosPagoE3, movimientosRehabilitacion, movimientosTraspasoE3, payloadPoliza, plantillaMotorContable,
   type Movimiento, type RenglonAuxiliar,
 } from '../../../supabase/functions/_shared/polizasDevengo';
@@ -20,11 +21,14 @@ import {
   CarteraEstadoService, normalizarParametrosCartera, numeroDeEtapa, pendienteCuota,
   type EstadoCartera, type EventoCartera, type ParametrosCarteraProducto,
 } from '../../../supabase/functions/_shared/carteraEstado';
+import { propuestaOriginacion } from '../../../supabase/functions/_shared/originacionCuenta';
+import { calendarioCapitalIgual, sumarMeses } from '@/app/components/cierre-diario/CarteraDevengo';
 
+const catalogoCuentas = CUENTAS.map((c, i) => ({ id: `cu-${i}`, cuenta_gl: c.cuenta_gl, nombre: c.nombre }));
 const motor = plantillaMotorContable({
   eventos: EVENTOS.map((e, i) => ({ id: `ev-${i}`, codigo: e.codigo, evento: e.evento })),
   componentes: COMPONENTES.map((c, i) => ({ id: `co-${i}`, codigo: c.codigo, nombre: c.nombre })),
-  cuentas: CUENTAS.map((c, i) => ({ id: `cu-${i}`, cuenta_gl: c.cuenta_gl, nombre: c.nombre })),
+  cuentas: catalogoCuentas,
 });
 
 function datos(): DatosCredito {
@@ -41,9 +45,8 @@ function datos(): DatosCredito {
 }
 
 /** Un crédito con su auxiliar, su mayor y su estado de cartera. */
-function credito(pc: ParametrosCarteraProducto) {
-  const d = datos();
-  const plan = construirPlanEfectivo(d);
+function credito(pc: ParametrosCarteraProducto, d: DatosCredito = datos()) {
+  let plan = construirPlanEfectivo(d);
   const c = {
     etapa: 1, saldoCapital: d.principal, interesDev: 0, interesOrden: 0, capExig: 0, intExig: 0,
     diferida: plan.comisionDiferidaNeta, amortAcum: 0, bolsa: bolsaVacia() as BolsaIva, ultima: d.fechaDesembolso,
@@ -58,6 +61,7 @@ function credito(pc: ParametrosCarteraProducto) {
     })),
   };
   const ivaPeriodo = new Map<number, number>();
+  const ivaArrastre = new Map<number, number>();   // J_CREDITO_AMORTIZACIONES.iva_arrastre
   const eventos: { fecha: string; e: EventoCartera }[] = [];
   const gl = new Map<string, SaldoCuentaGL>();
   let pendientes: RenglonAuxiliar[] = [];
@@ -67,7 +71,7 @@ function credito(pc: ParametrosCarteraProducto) {
   const polizas: string[] = [];
   const contabilizar = () => {
     for (const g of agruparRenglones(pendientes)) {
-      const p = construirPoliza(g, motor);
+      const p = construirPoliza(g, motor, catalogoCuentas);
       expect(p.ok, p.error).toBe(true);
       const { encabezado, detalle } = payloadPoliza(g, p);
       expect(encabezado.total_debit).toBe(encabezado.total_credit);
@@ -108,12 +112,12 @@ function credito(pc: ParametrosCarteraProducto) {
           c.bolsa = { ...c.bolsa, cuentasOrden: r2(c.bolsa.cuentasOrden + d.ivaInteres) };
         }
       }
-      const t = CarteraEstadoService.cierreDiario(estado, fecha, pc, { diasEtapa2: 31 });
+      const t = CarteraEstadoService.cierreDiario(estado, fecha, pc);
       const etapa = numeroDeEtapa(t.estado.etapa_riesgo);
       // IVA de la cuota = IVA devengado del periodo al cerrarlo.
       for (const p of plan.periodos.filter(p => p.fechaFin > desde && p.fechaFin <= fecha)) {
         const cuota = t.estado.cuotas.find(q => q.numero === p.numero)!;
-        if (cuota.estatus_cuota !== 'PAGADA') cuota.iva = ivaPeriodo.get(p.numero) ?? 0;
+        if (cuota.estatus_cuota !== 'PAGADA') cuota.iva = r2((ivaPeriodo.get(p.numero) ?? 0) + (ivaArrastre.get(p.numero) ?? 0));
       }
       // 2. EVT_CR_EXIGIBLE (sólo Etapas 1-2).
       if (c.etapa < 3) {
@@ -128,13 +132,20 @@ function credito(pc: ParametrosCarteraProducto) {
         aux(fecha, c.etapa, movimientosExigible({ capital: cap, interes: int }));
         c.capExig = r2(c.capExig + cap); c.intExig = r2(c.intExig + int);
       }
-      // 3. EVT_CR_TRASP_E3 con los saldos ya devengados y reclasificados.
+      // 3. EVT_CR_TRASP_E3 con los saldos ya devengados y reclasificados (etapa de origen).
       if (c.etapa < 3 && etapa === 3) {
-        aux(fecha, 3, movimientosTraspasoE3({
+        aux(fecha, c.etapa, movimientosTraspasoE3({
           capital: c.saldoCapital, capitalExigible: c.capExig, interesDevengado: c.interesDev, interesExigible: c.intExig,
           ivaDevengado: c.bolsa.devengadoNoCobrado, comisionPendiente: r2(c.diferida - c.amortAcum),
         }));
         c.capExig = 0; c.intExig = 0;
+      }
+      // 4. EVT_CR_TRASP_E2: Etapa 1 → 2.
+      if (c.etapa === 1 && etapa === 2) {
+        aux(fecha, 1, movimientosCambioEtapa2(EVT.TRASP_E2, {
+          capital: c.saldoCapital, capitalExigible: c.capExig, interesDevengado: c.interesDev, interesExigible: c.intExig,
+          ivaDevengado: c.bolsa.devengadoNoCobrado, comisionPendiente: r2(c.diferida - c.amortAcum),
+        }));
       }
       estado = t.estado; c.etapa = etapa; c.ultima = fecha;
       eventos.push(...t.eventos.map(e => ({ fecha, e })));
@@ -181,6 +192,13 @@ function credito(pc: ParametrosCarteraProducto) {
       const t = CarteraEstadoService.aplicarPago(estado, { fecha, monto: r2(capital + interes + iva) }, pc);
       estado = t.estado;
       eventos.push(...t.eventos.map(e => ({ fecha, e })));
+      if (t.eventos.some(e => e.tipo === 'REGRESO_ETAPA1')) {
+        aux(fecha, 2, movimientosCambioEtapa2(EVT.REGRESO_E2_E1, {
+          capital: c.saldoCapital, capitalExigible: c.capExig, interesDevengado: c.interesDev, interesExigible: c.intExig,
+          ivaDevengado: c.bolsa.devengadoNoCobrado, comisionPendiente: r2(c.diferida - c.amortAcum),
+        }));
+        c.etapa = 1;
+      }
       if (t.eventos.some(e => e.tipo === 'REHABILITACION')) {
         aux(fecha, 1, movimientosRehabilitacion({
           capital: c.saldoCapital, interesDevengado: c.interesDev, ivaDevengado: c.bolsa.devengadoNoCobrado,
@@ -190,6 +208,31 @@ function credito(pc: ParametrosCarteraProducto) {
         c.bolsa = { ...c.bolsa, devengadoNoCobrado: r2(c.bolsa.devengadoNoCobrado + c.bolsa.cuentasOrden), cuentasOrden: 0 };
         c.etapa = 1;
       }
+      return { transicion: t, conciliacion: contabilizar() };
+    },
+    /** /reestructurar: nuevo calendario sobre el saldo; lo devengado no cobrado va a la primera cuota. */
+    reestructurar(fecha: string, calendario: { fechaPago: string; capital: number }[]) {
+      expect(c.ultima).toBe(fecha);
+      const base = Math.max(...estado.cuotas.map(q => q.numero), ...plan.periodos.map(p => p.numero));
+      const pendiente = r2(c.diferida - c.amortAcum);
+      const nuevo = construirPlanEfectivo({
+        fechaDesembolso: fecha, principal: c.saldoCapital, comisionApertura: Math.max(pendiente, 0),
+        costosDirectos: Math.max(-pendiente, 0), tasaNominalAnual: 0.24, convencion: 'ACT/360',
+        calendario: calendario.map((f, i) => ({ numero: base + i + 1, fechaPago: f.fechaPago, capital: f.capital })),
+      });
+      const intArr = r2(c.interesDev + c.interesOrden);
+      const ivaArr = r2(c.bolsa.devengadoNoCobrado + c.bolsa.cuentasOrden);
+      const t = CarteraEstadoService.reestructurar(estado, nuevo.periodos.map((p, i) => ({
+        fecha_vencimiento: p.fechaFin, capital: r2(p.capital),
+        interes: r2(p.interesNominal + (i === 0 ? intArr : 0)), iva: r2(p.interesNominal * 0.16 + (i === 0 ? ivaArr : 0)),
+      })), fecha);
+      if (c.etapa < 3) aux(fecha, c.etapa, movimientosExigible({ capital: -c.capExig, interes: -c.intExig }));
+      c.capExig = 0; c.intExig = 0;
+      ivaArrastre.set(base + 1, ivaArr);
+      // El plan conserva la comisión diferida total del crédito (leerPlan la toma del maestro).
+      plan = { ...nuevo, comisionDiferidaNeta: c.diferida };
+      estado = t.estado;
+      eventos.push(...t.eventos.map(e => ({ fecha, e })));
       return { transicion: t, conciliacion: contabilizar() };
     },
   };
@@ -359,10 +402,231 @@ describe('EVT_CR_EXIGIBLE en Etapa 1', () => {
   });
 });
 
+const CUENTAS_E1 = [CTA.CARTERA_E1, CTA.INT_DEV_E1, CTA.DEUDORES_IVA_E1, CTA.CARTERA_EXIGIBLE_E1, CTA.COMISION_ANTICIPADA_E1];
+const CUENTAS_E2 = [CTA.CARTERA_E2, CTA.INT_DEV_E2, CTA.DEUDORES_IVA_E2, CTA.CARTERA_EXIGIBLE_E2, CTA.COMISION_ANTICIPADA_E2];
+const CUENTAS_E3 = [CTA.CARTERA_E3, CTA.INT_DEV_E3, CTA.DEUDORES_IVA_E3, CTA.COMISION_ANTICIPADA_E3];
+const enCero = (cr: ReturnType<typeof credito>, ctas: string[]) => ctas.filter(c => cr.saldoGl(c) !== 0);
+
+describe('(a) Etapa 1 → Etapa 2 (día 30) → Etapa 3 (día 90) con pólizas', () => {
+  const pc = normalizarParametrosCartera({});   // periódico, DIAS_MORA 90, Etapa 2 a los 30 días
+
+  it('reclasifica a cuentas de Etapa 2, sigue devengando en balance y después pasa a Etapa 3; cuadra todos los días', () => {
+    const cr = credito(pc);
+    correr(cr, '2026-01-14', '2026-03-14');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_1');
+
+    correr(cr, '2026-03-15', '2026-03-15');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_2');
+    expect(cr.polizas).toContain(`2026-03-15 ${EVT.TRASP_E2}`);
+    // El 100 % de los saldos de Etapa 1 pasó a Etapa 2.
+    expect(enCero(cr, CUENTAS_E1)).toEqual([]);
+    expect(cr.saldoGl(CTA.CARTERA_E2) + cr.saldoGl(CTA.CARTERA_EXIGIBLE_E2)).toBeGreaterThan(50_000);
+    expect(cr.saldoGl(CTA.INT_DEV_E2)).toBeGreaterThan(0);
+    expect(-cr.saldoGl(CTA.COMISION_ANTICIPADA_E2)).toBeGreaterThan(0);
+
+    // En Etapa 2 el devengo NO se suspende: sigue en balance y resultados, en cuentas de Etapa 2.
+    const ingresos = -cr.saldoGl(CTA.INGRESO_INTERESES);
+    const intE2 = cr.saldoGl(CTA.INT_DEV_E2);
+    correr(cr, '2026-03-16', '2026-04-20');
+    expect(-cr.saldoGl(CTA.INGRESO_INTERESES)).toBeGreaterThan(ingresos);
+    expect(cr.saldoGl(CTA.INT_DEV_E2)).toBeGreaterThan(intE2);
+    expect(cr.saldoGl(CTA.CO_INTERESES_E3)).toBe(0);
+    expect(enCero(cr, CUENTAS_E1)).toEqual([]);
+    // La cuota 3 se volvió exigible ya en Etapa 2: Cartera Vigente Exigible Etapa 2.
+    expect(cr.polizas).toContain(`2026-04-14 ${EVT.EXIGIBLE}`);
+    expect(cr.saldoGl(CTA.CARTERA_EXIGIBLE_E2)).toBe(r2(cr.c.capExig + cr.c.intExig));
+
+    correr(cr, '2026-04-21', '2026-05-14');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_3');
+    expect(cr.eventos.find(x => x.e.tipo === 'TRASPASO_ETAPA3')?.fecha).toBe('2026-05-14');   // día 90
+    // El traspaso a Etapa 3 sale de las cuentas de Etapa 2.
+    expect(enCero(cr, [...CUENTAS_E1, ...CUENTAS_E2])).toEqual([]);
+    expect(cr.saldoGl(CTA.CARTERA_E3)).toBe(60_000);
+    correr(cr, '2026-05-15', '2026-05-20');
+    expect(cr.polizas).toContain(`2026-05-20 ${EVT.DEV_E3_ORD}`);
+  });
+
+  it('Etapa 2 → Etapa 1 en línea al ponerse al corriente (EVT_CR_REGRESO_E2_E1)', () => {
+    const cr = credito(pc);
+    correr(cr, '2026-01-14', '2026-03-20');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_2');
+    const r = cr.pagar('2026-03-20', [1, 2]);
+    expect(r.conciliacion.cuadra).toBe(true);
+    expect(r.transicion.eventos).toContainEqual({ tipo: 'REGRESO_ETAPA1', motivo: 'AL_CORRIENTE' });
+    expect(cr.polizas).toContain(`2026-03-20 ${EVT.PAGO_ORD}`);
+    expect(cr.polizas).toContain(`2026-03-20 ${EVT.REGRESO_E2_E1}`);
+    expect(enCero(cr, CUENTAS_E2)).toEqual([]);
+    expect(cr.saldoGl(CTA.CARTERA_E1)).toBe(40_000);
+    // El devengo regresa a cuentas de Etapa 1.
+    correr(cr, '2026-03-21', '2026-03-25');
+    expect(enCero(cr, CUENTAS_E2)).toEqual([]);
+    expect(cr.saldoGl(CTA.INT_DEV_E1)).toBeGreaterThan(0);
+  });
+});
+
+describe('(b) bullet: deterioro directo a Etapa 3 al día 30', () => {
+  it('un solo pago al vencimiento: Etapa 3 el día 30, sin pasar por Etapa 2; cuadra todos los días', () => {
+    const d = datos();
+    d.calendario = [{ numero: 1, fechaPago: '2026-04-13', capital: d.principal, interes: null }];
+    const cr = credito(normalizarParametrosCartera({ esquema_amortizacion: 'BULLET_PAGO_UNICO' }), d);
+    correr(cr, '2026-01-14', '2026-05-12');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_1');           // día 29
+    correr(cr, '2026-05-13', '2026-05-20');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_3');
+    expect(cr.eventos.find(x => x.e.tipo === 'TRASPASO_ETAPA3')).toMatchObject({
+      fecha: '2026-05-13', e: expect.objectContaining({ criterio: 'MORA_PRINCIPAL', dias_mora_principal: 30 }),
+    });
+    expect(cr.polizas.some(p => p.endsWith(EVT.TRASP_E2))).toBe(false);
+    expect(cr.saldoGl(CTA.CARTERA_E3)).toBe(60_000);
+    expect(enCero(cr, [...CUENTAS_E1, ...CUENTAS_E2])).toEqual([]);
+  });
+});
+
+describe('(c) reestructura en Etapa 3: retención hasta 3 pagos sostenidos', () => {
+  it('nace reestructurado en Etapa 3 y en observación; sólo el 3er pago puntual lo rehabilita; cuadra todos los días', () => {
+    const cr = credito(normalizarParametrosCartera({}));
+    correr(cr, '2026-01-14', '2026-05-20');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_3');
+    expect(cr.c.interesOrden).toBeGreaterThan(0);
+
+    const nuevas = ['2026-06-20', '2026-07-20', '2026-08-20', '2026-09-20', '2026-10-20', '2026-11-20']
+      .map(f => ({ fechaPago: f, capital: 10_000 }));
+    const r = cr.reestructurar('2026-05-20', nuevas);
+    expect(r.conciliacion.cuadra).toBe(true);
+    expect(cr.estado).toMatchObject({
+      etapa_riesgo: 'ETAPA_3', sub_estatus_cartera: 'OBSERVACION_PAGO_SOSTENIDO', contador_pago_sostenido: 0, es_reestructurado: true,
+    });
+    const [n1, n2, n3] = cr.estado.cuotas.filter(q => q.estatus_cuota !== 'PAGADA').map(q => q.numero);
+
+    let rehab: ReturnType<typeof cr.pagar> | null = null;
+    correr(cr, '2026-05-21', '2026-08-25', {
+      '2026-06-20': () => {
+        const p = cr.pagar('2026-06-20', [n1]);   // incluye lo devengado antes de reestructurar
+        expect(p.transicion.estado).toMatchObject({ etapa_riesgo: 'ETAPA_3', contador_pago_sostenido: 1 });
+      },
+      '2026-07-20': () => {
+        const p = cr.pagar('2026-07-20', [n2]);
+        expect(p.transicion.estado).toMatchObject({ etapa_riesgo: 'ETAPA_3', contador_pago_sostenido: 2 });
+      },
+      '2026-08-20': () => { rehab = cr.pagar('2026-08-20', [n3]); },
+    });
+    expect(rehab!.conciliacion.cuadra).toBe(true);
+    expect(rehab!.transicion.eventos.map(e => e.tipo)).toEqual(['PAGO_SOSTENIDO_CONTADO', 'CAMBIO_ETAPA', 'REHABILITACION']);
+    expect(cr.polizas).toContain(`2026-08-20 ${EVT.REHAB_E1}`);
+    expect(cr.estado).toMatchObject({ etapa_riesgo: 'ETAPA_1', sub_estatus_cartera: 'NORMAL' });
+    expect(enCero(cr, [...CUENTAS_E3, CTA.CO_INTERESES_E3, CTA.CO_IVA_E3, CTA.CO_CONTRACUENTA_E3])).toEqual([]);
+    expect(cr.saldoGl(CTA.CARTERA_E1)).toBe(30_000);
+  });
+
+  it('reestructura en Etapa 2 con cuotas exigibles: lo exigible regresa a por vencer y sigue en Etapa 2', () => {
+    const cr = credito(normalizarParametrosCartera({}));
+    correr(cr, '2026-01-14', '2026-03-20');
+    expect(cr.saldoGl(CTA.CARTERA_EXIGIBLE_E2)).toBeGreaterThan(0);
+    const r = cr.reestructurar('2026-03-20', ['2026-04-20', '2026-05-20', '2026-06-20'].map(f => ({ fechaPago: f, capital: 20_000 })));
+    expect(r.conciliacion.cuadra).toBe(true);
+    expect(cr.saldoGl(CTA.CARTERA_EXIGIBLE_E2)).toBe(0);
+    expect(cr.saldoGl(CTA.CARTERA_E2)).toBe(60_000);
+    expect(cr.estado).toMatchObject({ etapa_riesgo: 'ETAPA_2', sub_estatus_cartera: 'OBSERVACION_PAGO_SOSTENIDO' });
+    // Al corriente con el nuevo calendario no basta: sigue en Etapa 2 hasta el pago sostenido.
+    const [n1] = cr.estado.cuotas.filter(q => q.estatus_cuota !== 'PAGADA').map(q => q.numero);
+    correr(cr, '2026-03-21', '2026-04-20', { '2026-04-20': () => { cr.pagar('2026-04-20', [n1]); } });
+    expect(cr.estado).toMatchObject({ etapa_riesgo: 'ETAPA_2', contador_pago_sostenido: 1 });
+    expect(cr.polizas.some(p => p.endsWith(EVT.REGRESO_E2_E1))).toBe(false);
+  });
+});
+
 describe('repartirCobroInteres', () => {
   it('primero balance, luego cuentas de orden; informa el excedente', () => {
     expect(repartirCobroInteres({ balance: 100, cuentasOrden: 50 }, 120)).toEqual({ deBalance: 100, deCuentasOrden: 20, excedente: 0 });
     expect(repartirCobroInteres({ balance: 100, cuentasOrden: 50 }, 160)).toEqual({ deBalance: 100, deCuentasOrden: 50, excedente: 10 });
     expect(repartirCobroInteres({ balance: 0, cuentasOrden: 50 }, 30)).toEqual({ deBalance: 0, deCuentasOrden: 30, excedente: 0 });
+  });
+});
+
+// ═══ De la solicitud real a la operación ════════════════════════════════════
+// Mismo camino que la pantalla: GET /originacion/propuesta → POST /originar →
+// EOD diario → "Pagar exigible" / "Reestructurar" de Operaciones de crédito.
+
+/** Solicitud con la forma de J_CUENTAS_CORP_CLIENTES.data, guardada como texto JSON doble (como en producción). */
+function cuentaReal() {
+  const filas = datos().calendario.map(f => ({
+    no_pago: f.numero, fecha_pago: f.fechaPago.split('-').reverse().join('/'),
+    pago_capital: f.capital, pago_interes: f.interes, iva_interes: r2(Number(f.interes) * 0.16),
+  }));
+  const data = {
+    solicitud: {
+      header: { no_sol: 'BAN-PRUEBA-000001', tipo_persona: 'Moral', razon_social: 'Prueba SA', producto_id: 'p1' },
+      terminos_condiciones: {
+        parametros_simulacion: { tasa_interes: '24.0000', periodicidad: 'Mensual' },
+        _raw: { tasa: '24.0000', frecuencia: 'Mensual', fechaInicio: '13/02/2026', tipoCalculo: '360', moneda: 'MXN' },
+      },
+      simulacion: { tipo_tabla: '360', resultado_simulacion: filas },
+      comisiones: [{ tipoComision: 'Comisión por Apertura', montoCalculado: 1_200 }],
+    },
+  };
+  return { data: JSON.stringify(JSON.stringify(data)), cuenta: { id: 'A', producto_id: 'p1', monto_aut: '$60,000.00', fecha_disper: null } };
+}
+
+/** Lo que GET /creditos marca como exigible a la fecha valor (cuotas vencidas sin pagar). */
+const exigibleUi = (cr: ReturnType<typeof credito>, fecha: string) =>
+  cr.estado.cuotas.filter(q => q.estatus_cuota !== 'PAGADA' && q.fecha_vencimiento <= fecha).map(q => q.numero);
+
+describe('solicitud real → originación → EOD → operaciones', () => {
+  const pc = normalizarParametrosCartera({});
+  const { data, cuenta } = cuentaReal();
+  const r = propuestaOriginacion(data, cuenta);
+  const p = r.propuesta!;
+  const datosOriginacion = (): DatosCredito => ({
+    fechaDesembolso: p.fecha_desembolso, principal: p.principal, comisionApertura: p.comision_apertura, costosDirectos: 0,
+    tasaNominalAnual: p.tasa_nominal_anual, convencion: p.convencion, calendario: p.calendario,
+  });
+
+  it('la propuesta sale completa de la solicitud', () => {
+    expect(r.errores).toEqual([]);
+    expect(p).toMatchObject({
+      principal: 60_000, tasa_nominal_anual: 0.24, convencion: 'ACT/360', tipo_cartera: 'COMERCIAL',
+      comision_apertura: 1_200, fecha_desembolso: '2026-01-13',   // un periodo antes del primer pago
+    });
+    expect(p.calendario).toHaveLength(6);
+  });
+
+  it('pagando lo exigible en cada vencimiento se liquida en Etapa 1 y cuadra todos los días', () => {
+    const cr = credito(pc, datosOriginacion());
+    expect(cr.polizas).toContain(`2026-01-13 ${EVT.ORIG}`);
+    const pagos: Record<string, () => void> = {};
+    for (const f of p.calendario) {
+      pagos[f.fechaPago] = () => {
+        const exig = exigibleUi(cr, f.fechaPago);
+        expect(exig).toEqual([f.numero]);
+        expect(cr.pagar(f.fechaPago, exig).conciliacion.cuadra).toBe(true);
+      };
+    }
+    correr(cr, '2026-01-14', '2026-07-13', pagos);
+    expect(cr.estado.cuotas.every(q => q.estatus_cuota === 'PAGADA')).toBe(true);
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_1');
+    expect(cr.c.saldoCapital).toBe(0);
+    expect(enCero(cr, [CTA.CARTERA_E1, CTA.CARTERA_EXIGIBLE_E1, ...CUENTAS_E2, ...CUENTAS_E3])).toEqual([]);
+    expect(cr.eventos.some(x => x.e.tipo === 'TRASPASO_ETAPA2' || x.e.tipo === 'TRASPASO_ETAPA3')).toBe(false);
+  });
+
+  it('sin pagos cae a Etapa 2; reestructura con el calendario de la pantalla y regresa a Etapa 1 por pago sostenido', () => {
+    const cr = credito(pc, datosOriginacion());
+    correr(cr, '2026-01-14', '2026-03-20');
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_2');
+
+    const nuevo = calendarioCapitalIgual(cr.c.saldoCapital, 4, sumarMeses('2026-03-20', 1));
+    expect(r2(nuevo.reduce((s, f) => s + f.capital, 0))).toBe(cr.c.saldoCapital);
+    expect(cr.reestructurar('2026-03-20', nuevo.map(f => ({ fechaPago: f.fecha_vencimiento, capital: f.capital }))).conciliacion.cuadra).toBe(true);
+    expect(cr.estado).toMatchObject({ etapa_riesgo: 'ETAPA_2', es_reestructurado: true });
+
+    const pagos: Record<string, () => void> = {};
+    for (const f of nuevo) pagos[f.fecha_vencimiento] = () => { cr.pagar(f.fecha_vencimiento, exigibleUi(cr, f.fecha_vencimiento)); };
+    correr(cr, '2026-03-21', nuevo[3].fecha_vencimiento, pagos);
+
+    expect(cr.eventos).toContainEqual(expect.objectContaining({ e: { tipo: 'REGRESO_ETAPA1', motivo: 'PAGO_SOSTENIDO' } }));
+    expect(cr.polizas.some(x => x.endsWith(EVT.REGRESO_E2_E1))).toBe(true);
+    expect(cr.estado.etapa_riesgo).toBe('ETAPA_1');
+    expect(cr.c.saldoCapital).toBe(0);
+    expect(enCero(cr, [CTA.CARTERA_E1, CTA.CARTERA_EXIGIBLE_E1, ...CUENTAS_E2, ...CUENTAS_E3])).toEqual([]);
   });
 });
