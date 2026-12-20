@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
-  decodificarJson, fechaIso, numero, propuestaOriginacion,
+  decodificarJson, fechaIso, mesesPorPeriodo, numero, propuestaOriginacion,
 } from '../../../supabase/functions/_shared/originacionCuenta';
 import { construirPlanEfectivo } from '../../../supabase/functions/_shared/devengoNormativo';
 
@@ -104,3 +104,30 @@ describe('propuestaOriginacion', () => {
     expect(propuestaOriginacion(s, { id: 'c1' }).errores).toContain('La solicitud no tiene tasa de interés.');
   });
 });
+
+describe('desembolso por periodicidad (caso real: bullet trimestral)', () => {
+  /** Solicitud BAN-DIGITAL-20261012-000004: un solo pago de 100 M el 10/01/2027, trimestral, 8 %. */
+  const bullet = (interes: number) => ({
+    solicitud: {
+      header: { no_sol: 'BAN-X', tipo_persona: 'Moral' },
+      terminos_condiciones: { _raw: { tasa: '8.0000', frecuencia: 'Trimestral', fechaInicio: '10/01/2027', tipoCalculo: '360' } },
+      simulacion: { resultado_simulacion: [{ no_pago: 1, fecha_pago: '10/01/2027', pago_capital: 100_000_000, pago_interes: interes }] },
+    },
+  });
+
+  it('periodicidad → meses', () => {
+    expect([mesesPorPeriodo('Mensual'), mesesPorPeriodo('Bimestral'), mesesPorPeriodo('Trimestral'),
+      mesesPorPeriodo('Semestral'), mesesPorPeriodo('Anual'), mesesPorPeriodo('Quincenal'), mesesPorPeriodo(null)])
+      .toEqual([1, 2, 3, 6, 12, null, null]);
+  });
+  it('un solo pago trimestral: el desembolso se propone tres meses antes y cuadra con el interés', () => {
+    const r = propuestaOriginacion(bullet(2_000_000), { id: 'c1' });
+    expect(r.propuesta!.fecha_desembolso).toBe('2026-10-10');   // 92 días; el interés de la solicitud implica 90
+    expect(r.advertencias.some(a => a.includes('corresponde a unos'))).toBe(false);
+  });
+  it('avisa cuando el interés del primer pago no corresponde al plazo propuesto', () => {
+    const r = propuestaOriginacion(bullet(5_000_000), { id: 'c1' });
+    expect(r.advertencias.some(a => a.includes('corresponde a unos 225 días'))).toBe(true);
+  });
+});
+

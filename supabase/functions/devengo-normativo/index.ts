@@ -1063,7 +1063,35 @@ async function aplicarPagoOrdinario(
   await registrarAuxiliar(tx, param, fecha, etapa, movs, referencia);
 
   const cartera = await aplicarPagoCartera(tx, param, fecha, r2(capital + interes + iva), cobro.bolsa, referencia);
-  return { fecha, cobro, cartera, interes_de_cuentas_orden: interesOrden };
+  const liquidado = await liquidarSiTerminado(tx, creditoId, fecha, cobro.bolsa);
+  return { fecha, cobro, cartera, interes_de_cuentas_orden: interesOrden, liquidado };
+}
+
+/**
+ * Tras un pago ordinario: si ya no queda capital, cuotas sin pagar, interés
+ * devengado (balance u orden) ni IVA por cobrar, el crédito queda LIQUIDADO.
+ * Con cualquier residuo sigue ACTIVO, para que se vea en Operaciones.
+ */
+async function liquidarSiTerminado(tx: any, creditoId: string, fecha: string, bolsa: BolsaIva): Promise<boolean> {
+  const [p] = await tx`
+    SELECT p.*, (SELECT COUNT(*)::int FROM "EFINANCIANET_DB"."J_CREDITO_AMORTIZACIONES" a
+                 WHERE a.credito_id = p.credito_id AND a.estatus_cuota <> 'PAGADA') AS cuotas_pendientes
+    FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" p WHERE p.credito_id = ${creditoId}::uuid`;
+  const residuo = Math.abs(n(p.saldo_capital)) + Math.abs(n(p.interes_devengado_no_cobrado)) + Math.abs(n(p.interes_cuentas_orden))
+    + Math.abs(bolsa.devengadoNoCobrado) + Math.abs(bolsa.cuentasOrden);
+  if (p.cuotas_pendientes > 0 || residuo > 0.01) return false;
+  await tx`
+    UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+    SET estatus = 'LIQUIDADO', updated_at = now() WHERE credito_id = ${creditoId}::uuid`;
+  await tx`
+    INSERT INTO "EFINANCIANET_DB"."J_CREDITO_ESTADO_BITACORA"
+      (credito_id, fecha_operativa, origen, evento, etapa_anterior, etapa_nueva,
+       sub_estatus_anterior, sub_estatus_nuevo, contador_pago_sostenido, detalle)
+    VALUES (${creditoId}::uuid, ${fecha}::date, 'PAGO', 'LIQUIDACION_TOTAL',
+            ${"ETAPA_" + p.etapa}, ${"ETAPA_" + p.etapa}, ${p.sub_estatus_cartera ?? null},
+            ${p.sub_estatus_cartera ?? null}, ${p.contador_pago_sostenido ?? null},
+            ${JSON.stringify({ motivo: "ULTIMA_CUOTA_PAGADA" })})`;
+  return true;
 }
 
 app.post(`${P}/pago-ordinario`, async (c) => {
@@ -1178,9 +1206,18 @@ app.post(`${P}/pago-cartera`, async (c) => {
               ${vacio ? "OMITIDO" : "PENDIENTE"}, ${vacio ? "El pago no trae capital, interés ni IVA del interés." : null})
       ON CONFLICT (credito_id, referencia) DO NOTHING
       RETURNING id::text, estatus`;
-    const fila = nuevo ?? (await sql`
+    let fila = nuevo ?? (await sql`
       SELECT id::text, estatus, motivo FROM "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
       WHERE credito_id = ${creditoId}::uuid AND referencia = ${referencia}`)[0];
+    // Un OMITIDO no cobró nada: si se reenvía con montos, se reactiva y se intenta.
+    if (!nuevo && fila.estatus === "OMITIDO" && !vacio) {
+      [fila] = await sql`
+        UPDATE "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
+        SET capital = ${comp.capital}, interes = ${comp.interes}, iva_interes = ${comp.iva}, otros = ${sql.json(comp.otros)},
+            estatus = 'PENDIENTE', motivo = NULL, updated_at = now()
+        WHERE id = ${fila.id}::uuid AND estatus = 'OMITIDO'
+        RETURNING id::text, estatus, motivo`;
+    }
     if (fila.estatus !== "PENDIENTE") {
       return c.json({ ok: true, id: fila.id, estatus: fila.estatus, motivo: fila.motivo ?? null, ya_registrado: !nuevo, otros: comp.otros });
     }

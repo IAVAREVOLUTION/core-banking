@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { GeneracionContableTab } from './GeneracionContableTab';
 import { toast } from '@/app/lib/notificaciones';
-import { notificarPagoDevengo, avisarResultadoDevengo } from '@/app/lib/pagoCarteraDevengo';
+import { notificarPagoDevengo, avisarResultadoDevengo, conceptosPendientesAviso } from '@/app/lib/pagoCarteraDevengo';
 import { useOrdenTabla, coincideBusqueda } from '@/app/lib/ordenTabla';
 import { projectId, publicAnonKey } from '/utils/supabase/info';
 import { INSTITUCION_RAZON_SOCIAL } from '../solicitudes/solicitudCreditoStore';
@@ -426,9 +426,20 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
     finally { setSaving(false); }
   };
 
+  /** Líneas pendientes del aviso leídas del servidor (no de lo que la pantalla alcanzó a cargar). */
+  const leerConceptosDevengo = async () => {
+    const [d, p] = await Promise.all([
+      fetch(`${API_BASE}/cartera/facturas/${aviso.id}/detalle`, { headers: HDR }).then(r => r.json()),
+      fetch(`${API_BASE}/cartera/pagos/${aviso.solicitud_id}`, { headers: HDR }).then(r => r.json()),
+    ]);
+    return conceptosPendientesAviso(aviso.id, Array.isArray(d?.detalle) ? d.detalle : [], Array.isArray(p?.data) ? p.data : []);
+  };
+
   const handleAplicarPago = async () => {
     setPaying(true);
     try {
+      // Antes de pagar: lo que se cobra de cada línea, para el devengo normativo.
+      const conceptosDevengo = aviso.solicitud_id ? await leerConceptosDevengo().catch(() => null) : null;
       const res = await fetch(`${API_BASE}/cartera/facturas/${aviso.id}/pagar`, {
         method: 'PATCH',
         headers: { ...HDR, 'Content-Type': 'application/json' },
@@ -449,16 +460,16 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
       }
       setAviso(prev => ({ ...prev, estatus: 'Pagado' }));
       onPagado(aviso.id);
-      // Puente al devengo normativo: lo que quedaba pendiente de cada línea del aviso.
+      // Puente al devengo normativo (sólo créditos originados ahí; nunca lanza).
       if (aviso.solicitud_id) {
-        notificarPagoDevengo({
-          creditoId: String(aviso.solicitud_id), referencia: `COBRANZA-${aviso.id}`, origen: 'COBRANZA',
-          fechaPago: new Date().toISOString().slice(0, 10),
-          conceptos: detalle.map(l => ({
-            cve: String(l.cve_subproducto || ''),
-            monto: Math.round(((Number(l.subtotal) || Number(l.monto) || 0) - (pagadoPorLinea[String(l.id)] || 0)) * 100) / 100,
-          })),
-        }).then(avisarResultadoDevengo);
+        if (conceptosDevengo) {
+          notificarPagoDevengo({
+            creditoId: String(aviso.solicitud_id), referencia: `COBRANZA-${aviso.id}`, origen: 'COBRANZA',
+            fechaPago: new Date().toISOString().slice(0, 10), conceptos: conceptosDevengo,
+          }).then(avisarResultadoDevengo);
+        } else {
+          avisarResultadoDevengo({ estatus: 'ERROR', motivo: 'No se pudieron leer las líneas del aviso.' });
+        }
       }
     } catch (e: any) { toast.error(`Error: ${e.message}`); }
     finally { setPaying(false); }

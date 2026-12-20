@@ -18,6 +18,31 @@ export interface ResultadoDevengo {
   ya_registrado?: boolean;
 }
 
+const num = (v: unknown) => parseFloat(String(v ?? 0).replace(/[^0-9.-]/g, '')) || 0;
+
+/**
+ * Lo pendiente de cada línea de un aviso (Cobranza): monto de la línea menos lo
+ * ya pagado a esa línea en J_PAGOS (sin cancelados). Recibe lo leído del
+ * servidor al momento de pagar, no lo que la pantalla tenga cargado.
+ */
+export function conceptosPendientesAviso(
+  avisoId: string | number,
+  detalle: { id: string | number; cve_subproducto?: string; subtotal?: unknown; monto?: unknown }[],
+  pagos: { factura_id?: unknown; detalle_linea_id?: unknown; monto?: unknown; estatus?: unknown }[],
+): { cve: string; monto: number }[] {
+  const pagado = new Map<string, number>();
+  for (const p of pagos ?? []) {
+    if (String(p?.factura_id ?? '') !== String(avisoId) || String(p?.estatus ?? '') === 'Cancelado') continue;
+    if (p?.detalle_linea_id == null) continue;
+    const k = String(p.detalle_linea_id);
+    pagado.set(k, (pagado.get(k) ?? 0) + num(p.monto));
+  }
+  return (detalle ?? []).map(l => ({
+    cve: String(l.cve_subproducto || ''),
+    monto: Math.round(((num(l.subtotal) || num(l.monto)) - (pagado.get(String(l.id)) ?? 0)) * 100) / 100,
+  }));
+}
+
 export async function notificarPagoDevengo(p: {
   creditoId: string;
   referencia: string;

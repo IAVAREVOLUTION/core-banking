@@ -63,11 +63,26 @@ export function fechaIso(v: unknown): string | null {
 const dia = (iso: string) => Date.UTC(+iso.slice(0, 4), +iso.slice(5, 7) - 1, +iso.slice(8, 10));
 const diasEntre = (a: string, b: string) => Math.round((dia(b) - dia(a)) / 86_400_000);
 const sumarDias = (iso: string, n: number) => new Date(dia(iso) + n * 86_400_000).toISOString().slice(0, 10);
-/** Mismo día del mes anterior (o el último día de ese mes). */
-function mesAnterior(iso: string): string {
-  const y = +iso.slice(0, 4), m = +iso.slice(5, 7) - 1, d = +iso.slice(8, 10);
-  const ultimo = new Date(Date.UTC(y, m, 0)).getUTCDate();
-  return new Date(Date.UTC(y, m - 1, Math.min(d, ultimo))).toISOString().slice(0, 10);
+const sinAcentos = (s: unknown) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
+
+/** Mismo día `k` meses antes (o el último día de ese mes). */
+function mesesAntes(iso: string, k = 1): string {
+  const y = +iso.slice(0, 4), m = +iso.slice(5, 7) - 1 - k, d = +iso.slice(8, 10);
+  const ultimo = new Date(Date.UTC(y, m + 1, 0)).getUTCDate();
+  return new Date(Date.UTC(y, m, Math.min(d, ultimo))).toISOString().slice(0, 10);
+}
+
+/** Meses por periodo según la periodicidad de la solicitud (null si no se reconoce). */
+export function mesesPorPeriodo(periodicidad: unknown): number | null {
+  const p = sinAcentos(periodicidad);
+  if (!p) return null;
+  if (p.startsWith('mensual')) return 1;
+  if (p.startsWith('bimestral')) return 2;
+  if (p.startsWith('trimestral')) return 3;
+  if (p.startsWith('cuatrimestral')) return 4;
+  if (p.startsWith('semestral')) return 6;
+  if (p.startsWith('anual')) return 12;
+  return null;
 }
 
 /**
@@ -87,7 +102,6 @@ export function decodificarJson(raw: unknown): Record<string, any> {
   return x && typeof x === 'object' && !Array.isArray(x) ? x : {};
 }
 
-const sinAcentos = (s: unknown) => String(s ?? '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '');
 
 /** Primer valor definido entre varias rutas. */
 function primero(...vs: unknown[]) {
@@ -157,15 +171,28 @@ export function propuestaOriginacion(
   let desembolso = fechaIso(cuenta.fecha_disper) ?? fechaIso(raw.fechaInicio) ?? fechaIso(cuenta.fecha_inicio);
   if (primerPago && (!desembolso || desembolso >= primerPago)) {
     const segundo = calendario[1]?.fechaPago;
-    // Mensual (o sin segundo pago): mismo día del mes anterior; otra periodicidad: el mismo intervalo.
+    // Un periodo antes: por la periodicidad de la solicitud; si no se reconoce, por el
+    // intervalo entre los dos primeros pagos (28-31 días = un mes); sin segundo pago, un mes.
+    const meses = mesesPorPeriodo(solicitud.periodicidad);
     const intervalo = segundo && segundo > primerPago ? diasEntre(primerPago, segundo) : 0;
-    const propuesto = intervalo === 0 || (intervalo >= 28 && intervalo <= 31) ? mesAnterior(primerPago) : sumarDias(primerPago, -intervalo);
+    const propuesto = meses ? mesesAntes(primerPago, meses)
+      : intervalo === 0 || (intervalo >= 28 && intervalo <= 31) ? mesesAntes(primerPago, 1) : sumarDias(primerPago, -intervalo);
     advertencias.push(desembolso
       ? `La fecha de inicio (${desembolso}) no es anterior al primer pago (${primerPago}): se propone ${propuesto} (un periodo antes). Confírmela.`
       : `Sin fecha de dispersión: se propone ${propuesto} (un periodo antes del primer pago). Confírmela.`);
     desembolso = propuesto;
   }
   if (!desembolso) errores.push('No se pudo determinar la fecha de desembolso.');
+  // El interés del primer pago de la solicitud delata el plazo real del primer periodo.
+  const int1 = numero(calendario[0]?.interes);
+  if (desembolso && primerPago && int1 > 0 && principal > 0 && tasa > 0) {
+    const anio = convencion === 'ACT/365' ? 365 : 360;
+    const diasImplicitos = Math.round((int1 / (principal * tasa)) * anio);
+    const dias = diasEntre(desembolso, primerPago);
+    if (Math.abs(diasImplicitos - dias) > 3) {
+      advertencias.push(`El interés del primer pago (${int1.toFixed(2)}) corresponde a unos ${diasImplicitos} días, pero del desembolso (${desembolso}) al primer pago hay ${dias}: revise la fecha de desembolso.`);
+    }
+  }
 
   // ── Tipo de cartera ──
   const persona = sinAcentos(header.tipo_persona);
