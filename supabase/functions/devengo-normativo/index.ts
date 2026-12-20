@@ -65,6 +65,7 @@ import {
   type ResultadoTransicion, type SubEstatusCartera,
 } from "../_shared/carteraEstado.ts";
 import { propuestaOriginacion } from "../_shared/originacionCuenta.ts";
+import { componentesDePago } from "../_shared/pagoCartera.ts";
 
 const P = "/devengo-normativo";
 
@@ -997,6 +998,74 @@ async function aplicarPagoCartera(
   };
 }
 
+/**
+ * Pago ordinario dentro de `tx`: cobra capital, interés e IVA del interés a
+ * `fecha` (o a la fecha valor del crédito, su último día devengado, si es null).
+ * Lo cobrado sólo puede salir de lo devengado. No contabiliza: el llamador
+ * corre contabilizarPendientes después del COMMIT.
+ */
+async function aplicarPagoOrdinario(
+  tx: any, creditoId: string, fechaPedida: string | null,
+  m: { capital: number; interes: number; iva: number }, referencia: string | null,
+) {
+  const capital = r2(m.capital), interes = r2(m.interes), iva = r2(m.iva);
+  const [param] = await tx`
+    SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid FOR UPDATE`;
+  if (!param) throw falla("El crédito no está originado en el módulo de devengo.", 404);
+  if (param.estatus !== "ACTIVO") throw falla(`El crédito está ${param.estatus}.`, 409);
+  const fecha = fechaPedida ?? (param.ultima_fecha_devengo ? iso(param.ultima_fecha_devengo) : iso(param.fecha_desembolso));
+  const etapa = Number(param.etapa);
+  const bolsaAntes = await leerBolsaInteres(tx, creditoId, true);
+
+  // Lo cobrado sólo puede salir de lo devengado; cobrar más dejaría el mayor
+  // descuadrado contra el auxiliar. En Etapa 3 cuenta también lo de cuentas de orden.
+  let interesBalance = interes, interesOrden = 0;
+  // Etapas 1-2: lo exigible se cobra primero (sale de Cartera Vigente Exigible).
+  const capitalExigible = etapa === 3 ? 0 : r2(Math.min(capital, n(param.capital_exigible)));
+  const interesExigible = etapa === 3 ? 0 : r2(Math.min(interes, n(param.interes_exigible)));
+  if (etapa === 3) {
+    const rep = repartirCobroInteres(
+      { balance: n(param.interes_devengado_no_cobrado), cuentasOrden: n(param.interes_cuentas_orden) }, interes);
+    if (rep.excedente > 0) {
+      throw falla(`El interés cobrado (${interes}) excede el devengado (balance ${n(param.interes_devengado_no_cobrado)} + cuentas de orden ${n(param.interes_cuentas_orden)}): ejecute el cierre diario hasta ${fecha} antes del cobro.`, 409);
+    }
+    interesBalance = rep.deBalance;
+    interesOrden = rep.deCuentasOrden;
+  } else if (interes > r2(n(param.interes_devengado_no_cobrado) + 0.01)) {
+    throw falla(`El interés cobrado (${interes}) excede el devengado (${n(param.interes_devengado_no_cobrado)}): ejecute el cierre diario hasta el vencimiento antes del cobro.`, 409);
+  }
+  const ivaDisponible = etapa === 3 ? r2(bolsaAntes.devengadoNoCobrado + bolsaAntes.cuentasOrden) : bolsaAntes.devengadoNoCobrado;
+  if (iva > ivaDisponible) {
+    throw falla(`El IVA cobrado (${iva}) excede el IVA devengado (${ivaDisponible}): ejecute el cierre diario hasta ${fecha} antes del cobro.`, 409);
+  }
+  const cobro = aplicarCobroIva(bolsaAntes, iva);
+  await guardarBolsaInteres(tx, creditoId, cobro.bolsa);
+  if (iva > 0) {
+    await tx`
+      INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV"
+        (credito_id, concepto, fecha, tipo, monto, de_devengado, de_cuentas_orden, sin_devengo_previo, referencia)
+      VALUES (${creditoId}::uuid, 'INTERES', ${fecha}::date, 'COBRO', ${iva},
+              ${cobro.deDevengado}, ${cobro.deCuentasOrden}, ${cobro.sinDevengoPrevio}, ${referencia})`;
+  }
+  await tx`
+    UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
+    SET saldo_capital = saldo_capital - ${capital},
+        interes_devengado_no_cobrado = interes_devengado_no_cobrado - ${interesBalance},
+        interes_cuentas_orden = interes_cuentas_orden - ${interesOrden},
+        capital_exigible = capital_exigible - ${capitalExigible},
+        interes_exigible = interes_exigible - ${interesExigible},
+        updated_at = now()
+    WHERE credito_id = ${creditoId}::uuid`;
+  // Etapa 3: cuentas de Etapa 3 y reconocimiento de lo cobrado de cuentas de orden.
+  const movs = etapa === 3
+    ? movimientosPagoE3({ capital, interesBalance, interesOrden, ivaBalance: cobro.deDevengado, ivaOrden: cobro.deCuentasOrden })
+    : movimientosPago({ capital, interes, ivaInteres: iva, capitalExigible, interesExigible });
+  await registrarAuxiliar(tx, param, fecha, etapa, movs, referencia);
+
+  const cartera = await aplicarPagoCartera(tx, param, fecha, r2(capital + interes + iva), cobro.bolsa, referencia);
+  return { fecha, cobro, cartera, interes_de_cuentas_orden: interesOrden };
+}
+
 app.post(`${P}/pago-ordinario`, async (c) => {
   try {
     const b = await c.req.json();
@@ -1008,60 +1077,7 @@ app.post(`${P}/pago-ordinario`, async (c) => {
       return c.json({ error: "capital, interes e iva_interes deben ser ≥ 0 y sumar más de cero" }, 400);
     }
 
-    const res = await sql.begin(async (tx: any) => {
-      const [param] = await tx`
-        SELECT * FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid FOR UPDATE`;
-      if (!param) throw falla("El crédito no está originado en el módulo de devengo.", 404);
-      if (param.estatus !== "ACTIVO") throw falla(`El crédito está ${param.estatus}.`, 409);
-      const etapa = Number(param.etapa);
-      const bolsaAntes = await leerBolsaInteres(tx, creditoId, true);
-
-      // Lo cobrado sólo puede salir de lo devengado; cobrar más dejaría el mayor
-      // descuadrado contra el auxiliar. En Etapa 3 cuenta también lo de cuentas de orden.
-      let interesBalance = interes, interesOrden = 0;
-      // Etapas 1-2: lo exigible se cobra primero (sale de Cartera Vigente Exigible).
-      const capitalExigible = etapa === 3 ? 0 : r2(Math.min(capital, n(param.capital_exigible)));
-      const interesExigible = etapa === 3 ? 0 : r2(Math.min(interes, n(param.interes_exigible)));
-      if (etapa === 3) {
-        const rep = repartirCobroInteres(
-          { balance: n(param.interes_devengado_no_cobrado), cuentasOrden: n(param.interes_cuentas_orden) }, interes);
-        if (rep.excedente > 0) {
-          throw falla(`El interés cobrado (${interes}) excede el devengado (balance ${n(param.interes_devengado_no_cobrado)} + cuentas de orden ${n(param.interes_cuentas_orden)}): ejecute el cierre diario hasta ${fecha} antes del cobro.`, 409);
-        }
-        interesBalance = rep.deBalance;
-        interesOrden = rep.deCuentasOrden;
-      }
-      const ivaDisponible = etapa === 3 ? r2(bolsaAntes.devengadoNoCobrado + bolsaAntes.cuentasOrden) : bolsaAntes.devengadoNoCobrado;
-      if (iva > ivaDisponible) {
-        throw falla(`El IVA cobrado (${iva}) excede el IVA devengado (${ivaDisponible}): ejecute el cierre diario hasta ${fecha} antes del cobro.`, 409);
-      }
-      const cobro = aplicarCobroIva(bolsaAntes, iva);
-      await guardarBolsaInteres(tx, creditoId, cobro.bolsa);
-      if (iva > 0) {
-        await tx`
-          INSERT INTO "EFINANCIANET_DB"."J_BOLSA_IVA_MOV"
-            (credito_id, concepto, fecha, tipo, monto, de_devengado, de_cuentas_orden, sin_devengo_previo, referencia)
-          VALUES (${creditoId}::uuid, 'INTERES', ${fecha}::date, 'COBRO', ${iva},
-                  ${cobro.deDevengado}, ${cobro.deCuentasOrden}, ${cobro.sinDevengoPrevio}, ${b.referencia ?? null})`;
-      }
-      await tx`
-        UPDATE "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM"
-        SET saldo_capital = saldo_capital - ${capital},
-            interes_devengado_no_cobrado = interes_devengado_no_cobrado - ${interesBalance},
-            interes_cuentas_orden = interes_cuentas_orden - ${interesOrden},
-            capital_exigible = capital_exigible - ${capitalExigible},
-            interes_exigible = interes_exigible - ${interesExigible},
-            updated_at = now()
-        WHERE credito_id = ${creditoId}::uuid`;
-      // Etapa 3: cuentas de Etapa 3 y reconocimiento de lo cobrado de cuentas de orden.
-      const movs = etapa === 3
-        ? movimientosPagoE3({ capital, interesBalance, interesOrden, ivaBalance: cobro.deDevengado, ivaOrden: cobro.deCuentasOrden })
-        : movimientosPago({ capital, interes, ivaInteres: iva, capitalExigible, interesExigible });
-      await registrarAuxiliar(tx, param, fecha, etapa, movs, b.referencia ?? null);
-
-      const cartera = await aplicarPagoCartera(tx, param, fecha, r2(capital + interes + iva), cobro.bolsa, b.referencia ?? null);
-      return { cobro, cartera, interes_de_cuentas_orden: interesOrden };
-    });
+    const res = await sql.begin((tx: any) => aplicarPagoOrdinario(tx, creditoId, fecha, { capital, interes, iva }, b.referencia ?? null));
 
     const contable = await contabilizarPendientes({ creditoId });
     return c.json({
@@ -1069,6 +1085,134 @@ app.post(`${P}/pago-ordinario`, async (c) => {
       credito_id: creditoId, fecha, total_cobrado: r2(capital + interes + iva),
       iva: res.cobro, interes_de_cuentas_orden: res.interes_de_cuentas_orden, cartera: res.cartera, contable,
     });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+// ─── Pagos de Cartera → devengo (J_DEVENGO_PAGO_CARTERA) ────────────────────
+
+/**
+ * Intenta cobrar en el devengo un pago de Cartera PENDIENTE, en la fecha valor
+ * del crédito. Si el devengo lo rechaza (p. ej. cobra IVA o interés aún no
+ * devengados) queda PENDIENTE con el motivo; se reintenta tras cada EOD.
+ */
+async function intentarPagoCartera(id: string) {
+  try {
+    const r = await sql.begin(async (tx: any) => {
+      const [pc] = await tx`
+        SELECT * FROM "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA" WHERE id = ${id}::uuid FOR UPDATE`;
+      if (!pc || pc.estatus !== "PENDIENTE") return { pc, aplicado: null };
+      const aplicado = await aplicarPagoOrdinario(tx, String(pc.credito_id), null,
+        { capital: n(pc.capital), interes: n(pc.interes), iva: n(pc.iva_interes) }, String(pc.referencia));
+      await tx`
+        UPDATE "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
+        SET estatus = 'APLICADO', motivo = NULL, fecha_valor = ${aplicado.fecha}::date, intentos = intentos + 1,
+            aplicado_at = now(), updated_at = now()
+        WHERE id = ${id}::uuid`;
+      return { pc, aplicado };
+    });
+    if (!r.pc) return { id, estatus: "NO_EXISTE" };
+    if (!r.aplicado) return { id, credito_id: String(r.pc.credito_id), estatus: r.pc.estatus, motivo: r.pc.motivo };
+    const contable = await contabilizarPendientes({ creditoId: String(r.pc.credito_id) });
+    return {
+      id, credito_id: String(r.pc.credito_id), estatus: "APLICADO", fecha_valor: r.aplicado.fecha,
+      cartera: r.aplicado.cartera, contable,
+    };
+  } catch (e: any) {
+    const motivo = String(e?.message ?? e).slice(0, 500);
+    await sql`
+      UPDATE "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
+      SET motivo = ${motivo}, intentos = intentos + 1, updated_at = now()
+      WHERE id = ${id}::uuid AND estatus = 'PENDIENTE'`;
+    return { id, estatus: "PENDIENTE", motivo };
+  }
+}
+
+/** Reintenta los pagos PENDIENTES (todos, o uno), del más antiguo al más nuevo. */
+async function reintentarPagosCartera(id?: string) {
+  const filas = id
+    ? [{ id }]
+    : await sql`
+        SELECT id::text FROM "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
+        WHERE estatus = 'PENDIENTE' ORDER BY created_at LIMIT 200`;
+  const out: any[] = [];
+  for (const f of filas) out.push(await intentarPagoCartera(String(f.id)));
+  return {
+    intentados: out.length,
+    aplicados: out.filter(x => x.estatus === "APLICADO").length,
+    pendientes: out.filter(x => x.estatus === "PENDIENTE").length,
+    resultados: out,
+  };
+}
+
+/**
+ * POST /pago-cartera — un pago aplicado en Cartera.
+ * Body: { credito_id, referencia, origen: APLICACION_PAGOS|COBRANZA|MANUAL,
+ *         fecha_pago?, conceptos: [{ cve: CAPITAL|INTERES|IVA_INT|…, monto }] }
+ * Créditos no originados en el devengo: { estatus: 'NO_ORIGINADO' } sin registrar nada.
+ * Idempotente por (credito_id, referencia).
+ */
+app.post(`${P}/pago-cartera`, async (c) => {
+  try {
+    const b = await c.req.json();
+    const creditoId = String(b.credito_id || "");
+    const referencia = String(b.referencia || "").trim();
+    const origen = String(b.origen || "MANUAL").toUpperCase();
+    if (!/^[0-9a-f-]{36}$/i.test(creditoId)) return c.json({ error: "credito_id (uuid) es requerido" }, 400);
+    if (!referencia) return c.json({ error: "referencia es requerida (llave para no cobrar dos veces)" }, 400);
+    if (!["APLICACION_PAGOS", "COBRANZA", "MANUAL"].includes(origen)) {
+      return c.json({ error: "origen debe ser APLICACION_PAGOS, COBRANZA o MANUAL" }, 400);
+    }
+    const [param] = await sql`
+      SELECT 1 FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid`;
+    if (!param) return c.json({ ok: true, estatus: "NO_ORIGINADO" });
+
+    const comp = componentesDePago(Array.isArray(b.conceptos) ? b.conceptos : []);
+    const vacio = comp.capital + comp.interes + comp.iva <= 0;
+    const [nuevo] = await sql`
+      INSERT INTO "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
+        (credito_id, referencia, origen, fecha_pago, capital, interes, iva_interes, otros, estatus, motivo)
+      VALUES (${creditoId}::uuid, ${referencia}, ${origen}, ${esIso(b.fecha_pago) ? b.fecha_pago : null}::date,
+              ${comp.capital}, ${comp.interes}, ${comp.iva}, ${sql.json(comp.otros)},
+              ${vacio ? "OMITIDO" : "PENDIENTE"}, ${vacio ? "El pago no trae capital, interés ni IVA del interés." : null})
+      ON CONFLICT (credito_id, referencia) DO NOTHING
+      RETURNING id::text, estatus`;
+    const fila = nuevo ?? (await sql`
+      SELECT id::text, estatus, motivo FROM "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA"
+      WHERE credito_id = ${creditoId}::uuid AND referencia = ${referencia}`)[0];
+    if (fila.estatus !== "PENDIENTE") {
+      return c.json({ ok: true, id: fila.id, estatus: fila.estatus, motivo: fila.motivo ?? null, ya_registrado: !nuevo, otros: comp.otros });
+    }
+    const r = await intentarPagoCartera(fila.id);
+    return c.json({ ok: true, ...r, ya_registrado: !nuevo, componentes: comp });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+/** GET /pago-cartera/pendientes — pagos de Cartera aún no cobrados en el devengo. */
+app.get(`${P}/pago-cartera/pendientes`, async (c) => {
+  try {
+    const filas = await sql`
+      SELECT p.id::text, p.credito_id::text, p.referencia, p.origen, p.fecha_pago::text AS fecha_pago,
+             p.capital::float8 AS capital, p.interes::float8 AS interes, p.iva_interes::float8 AS iva_interes,
+             p.motivo, p.intentos, p.created_at, c.no_cuenta, c.no_sol
+      FROM "EFINANCIANET_DB"."J_DEVENGO_PAGO_CARTERA" p
+      LEFT JOIN "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" c ON c.id = p.credito_id
+      WHERE p.estatus = 'PENDIENTE' ORDER BY p.created_at LIMIT 200`;
+    return c.json({ pendientes: filas });
+  } catch (e: any) {
+    return errorJson(c, e);
+  }
+});
+
+/** POST /pago-cartera/reintentar — { id? }: reintenta uno o todos los pendientes. */
+app.post(`${P}/pago-cartera/reintentar`, async (c) => {
+  try {
+    const b = await c.req.json().catch(() => ({}));
+    if (b.id && !/^[0-9a-f-]{36}$/i.test(String(b.id))) return c.json({ error: "id inválido" }, 400);
+    return c.json({ ok: true, ...(await reintentarPagosCartera(b.id ? String(b.id) : undefined)) });
   } catch (e: any) {
     return errorJson(c, e);
   }
@@ -1717,7 +1861,12 @@ app.post(`${P}/eod/ejecutar`, async (c) => {
       };
     });
 
-    return c.json({ ok: true, ...res, polizas: await leerPolizas(res.journalIds) });
+    // Pagos de Cartera que esperaban este devengo: ya pueden cobrarse a la fecha
+    // recién cerrada. Fuera de la transacción del cierre: si alguno falla, sigue
+    // PENDIENTE y el cierre queda aplicado.
+    const pagos_cartera = await reintentarPagosCartera()
+      .catch((e: any) => ({ error: String(e?.message ?? e) }));
+    return c.json({ ok: true, ...res, pagos_cartera, polizas: await leerPolizas(res.journalIds) });
   } catch (e: any) {
     return errorJson(c, e);
   }

@@ -15,6 +15,7 @@
 import { projectId, publicAnonKey } from '/utils/supabase/info';
 import { repararDataSolicitud } from './repararDataSolicitud';
 import { aplicarPago, money, type DocumentoCxC, type ResultadoAplicacionPago } from './motorAplicacionPagos';
+import { notificarPagoDevengo, type ResultadoDevengo } from './pagoCarteraDevengo';
 import { mapaPrelacion, ordenDe, claveConcepto, type FilaPrelacion } from './prelacionCargos';
 
 const API_BASE = `https://${projectId}.supabase.co/functions/v1/make-server-7e2d13d9`;
@@ -173,6 +174,8 @@ export interface ResultadoAplicacionCredito {
   motor: ResultadoAplicacionPago;
   persistido: boolean;
   yaAplicado?: boolean;
+  /** Resultado del cobro en el devengo normativo (sólo créditos originados ahí). */
+  devengo?: ResultadoDevengo;
 }
 
 /**
@@ -238,7 +241,13 @@ export async function aplicarPagoCredito(params: {
       return { ok: false, motor, persistido: false, error: 'El servidor aún no tiene la Aplicación de Pagos (falta desplegar la Edge Function).' };
     }
     if (!res.ok || json?.ok === false) return { ok: false, motor, persistido: false, error: json?.error || `HTTP ${res.status}` };
-    return { ok: true, motor, persistido: true, yaAplicado: json?.ya_aplicado === true };
+    // Puente al devengo normativo: idempotente por referencia, nunca lanza.
+    const devengo = await notificarPagoDevengo({
+      creditoId: params.solicitudId, referencia: params.referencia, origen: 'APLICACION_PAGOS',
+      fechaPago: params.fechaPago,
+      conceptos: motor.aplicacionesDetalle.map(a => ({ cve: a.claveConcepto, monto: a.montoAplicado })),
+    });
+    return { ok: true, motor, persistido: true, yaAplicado: json?.ya_aplicado === true, devengo };
   } catch (e: any) {
     return { ok: false, motor, persistido: false, error: e?.message || 'Error desconocido.' };
   }

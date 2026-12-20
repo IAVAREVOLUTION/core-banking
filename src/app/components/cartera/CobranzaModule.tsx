@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { GeneracionContableTab } from './GeneracionContableTab';
 import { toast } from '@/app/lib/notificaciones';
+import { notificarPagoDevengo, avisarResultadoDevengo } from '@/app/lib/pagoCarteraDevengo';
 import { useOrdenTabla, coincideBusqueda } from '@/app/lib/ordenTabla';
 import { projectId, publicAnonKey } from '/utils/supabase/info';
 import { INSTITUCION_RAZON_SOCIAL } from '../solicitudes/solicitudCreditoStore';
@@ -448,6 +449,17 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
       }
       setAviso(prev => ({ ...prev, estatus: 'Pagado' }));
       onPagado(aviso.id);
+      // Puente al devengo normativo: lo que quedaba pendiente de cada línea del aviso.
+      if (aviso.solicitud_id) {
+        notificarPagoDevengo({
+          creditoId: String(aviso.solicitud_id), referencia: `COBRANZA-${aviso.id}`, origen: 'COBRANZA',
+          fechaPago: new Date().toISOString().slice(0, 10),
+          conceptos: detalle.map(l => ({
+            cve: String(l.cve_subproducto || ''),
+            monto: Math.round(((Number(l.subtotal) || Number(l.monto) || 0) - (pagadoPorLinea[String(l.id)] || 0)) * 100) / 100,
+          })),
+        }).then(avisarResultadoDevengo);
+      }
     } catch (e: any) { toast.error(`Error: ${e.message}`); }
     finally { setPaying(false); }
   };

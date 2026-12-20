@@ -9,6 +9,8 @@
  *   POST /udis/mock                     UDIs simuladas para créditos de consumo (interés real)
  *   GET  /creditos                      créditos originados con lo exigible a su fecha valor
  *   POST /pago-ordinario | /prepago | /reestructurar
+ *   GET  /pago-cartera/pendientes       pagos de Cartera aún no cobrados en el devengo
+ *   POST /pago-cartera/reintentar       { id? }
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from '@/app/lib/notificaciones';
@@ -376,6 +378,80 @@ interface Credito {
 
 type Accion = { tipo: 'PAGO' | 'PREPAGO' | 'REESTRUCTURA'; credito: Credito };
 
+interface PagoPendiente {
+  id: string; credito_id: string; referencia: string; origen: string; fecha_pago: string | null;
+  capital: number; interes: number; iva_interes: number; motivo: string | null; intentos: number;
+  no_cuenta: string | null; no_sol: string | null;
+}
+
+/** Pagos aplicados en Cartera que el devengo aún no pudo cobrar. */
+function PagosCarteraPendientes({ onCambio }: { onCambio: () => void }) {
+  const [pendientes, setPendientes] = useState<PagoPendiente[]>([]);
+  const [reintentando, setReintentando] = useState<string | null>(null);
+
+  const cargar = useCallback(async () => {
+    try {
+      setPendientes((await llamar<{ pendientes?: PagoPendiente[] }>('/pago-cartera/pendientes')).pendientes ?? []);
+    } catch (e: any) {
+      toast.error('No se pudieron leer los pagos pendientes', { description: e.message });
+    }
+  }, []);
+  useEffect(() => { cargar(); }, [cargar]);
+
+  const reintentar = async (id?: string) => {
+    setReintentando(id ?? 'TODOS');
+    try {
+      const r = await llamar<{ aplicados: number; pendientes: number }>('/pago-cartera/reintentar', id ? { id } : {});
+      if (r.aplicados) toast.success(`${r.aplicados} pago(s) cobrados en el devengo`);
+      if (r.pendientes) toast.warning(`${r.pendientes} pago(s) siguen pendientes`, { description: 'Vea el motivo en la tabla.' });
+      await cargar();
+      onCambio();
+    } catch (e: any) {
+      toast.error('No se pudo reintentar', { description: e.message });
+    } finally {
+      setReintentando(null);
+    }
+  };
+
+  if (!pendientes.length) return null;
+  return (
+    <div className="border border-amber-200 rounded-lg bg-amber-50/50">
+      <div className="px-3 py-2 flex items-center justify-between border-b border-amber-200">
+        <span className="text-xs font-semibold text-amber-800">
+          Pagos de Cartera pendientes de cobrar en el devengo ({pendientes.length})
+        </span>
+        <button onClick={() => reintentar()} disabled={!!reintentando} className={BTN_SECUNDARIO}>
+          {reintentando === 'TODOS' ? 'Reintentando…' : 'Reintentar todos'}
+        </button>
+      </div>
+      <table className="w-full text-xs">
+        <thead className="text-gray-500 text-left">
+          <tr>
+            <th className="px-3 py-1.5">Cuenta</th><th className="px-3 py-1.5">Referencia</th><th className="px-3 py-1.5">Fecha de pago</th>
+            <th className="px-3 py-1.5 text-right">Capital + interés + IVA</th><th className="px-3 py-1.5">Motivo</th><th className="px-3 py-1.5" />
+          </tr>
+        </thead>
+        <tbody>
+          {pendientes.map(p => (
+            <tr key={p.id} className="border-t border-amber-100 align-top">
+              <td className="px-3 py-1.5 font-mono">{p.no_cuenta || p.no_sol || p.credito_id.slice(0, 8)}</td>
+              <td className="px-3 py-1.5 font-mono">{p.referencia}<div className="text-gray-400">{p.origen}</div></td>
+              <td className="px-3 py-1.5 font-mono">{p.fecha_pago ?? '—'}</td>
+              <td className="px-3 py-1.5 text-right font-mono">{moneda(p.capital + p.interes + p.iva_interes)}</td>
+              <td className="px-3 py-1.5 text-amber-800">{p.motivo ?? 'Sin intentar'}<div className="text-gray-400">{p.intentos} intento(s)</div></td>
+              <td className="px-3 py-1.5 text-right">
+                <button onClick={() => reintentar(p.id)} disabled={!!reintentando} className="text-blue-600 hover:underline disabled:opacity-40">
+                  {reintentando === p.id ? 'Reintentando…' : 'Reintentar'}
+                </button>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
   const [creditos, setCreditos] = useState<Credito[]>([]);
   const [cargando, setCargando] = useState(true);
@@ -406,6 +482,7 @@ export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
           {cargando && <Spinner className="h-3 w-3" />} Actualizar
         </button>
       </div>
+      <PagosCarteraPendientes onCambio={cargar} />
       <div className="border border-gray-200 rounded-lg bg-white overflow-x-auto">
         <table className="w-full text-xs">
           <thead className="bg-gray-50 text-gray-500 text-left">

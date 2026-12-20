@@ -148,3 +148,25 @@ describe('Operaciones de crédito', () => {
     expect(b.tasa_nominal_anual).toBeUndefined();
   });
 });
+
+describe('Pagos de Cartera pendientes en Operaciones', () => {
+  it('lista los pendientes con su motivo y reintenta uno', async () => {
+    respuestas = {
+      '/creditos': { creditos: [] },
+      '/pago-cartera/pendientes': { pendientes: [{
+        id: 'pp1', credito_id: 'c1', referencia: 'COBRANZA-77', origen: 'COBRANZA', fecha_pago: '2026-12-09',
+        capital: 100, interes: 20, iva_interes: 3.2, motivo: 'El IVA cobrado (3.2) excede el IVA devengado (1.5)', intentos: 1,
+        no_cuenta: '0001', no_sol: 'SOL-1',
+      }] },
+      '/pago-cartera/reintentar': { ok: true, aplicados: 1, pendientes: 0 },
+    };
+    act(() => root.render(<OperacionesCredito />));
+    await esperar();
+    expect(cont.textContent).toContain('Pagos de Cartera pendientes de cobrar en el devengo (1)');
+    expect(cont.textContent).toContain('excede el IVA devengado');
+    expect(cont.textContent).toContain('$123.20');
+    await clic('Reintentar');
+    expect(llamadas.find(l => l.ruta === '/pago-cartera/reintentar')!.body).toEqual({ id: 'pp1' });
+  });
+});
+
