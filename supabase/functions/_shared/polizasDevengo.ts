@@ -59,6 +59,8 @@ export const CTA = {
   CO_INTERESES_E3: '7101-01',
   CO_IVA_E3: '7101-02',
   CO_CONTRACUENTA_E3: '7199-01',
+  ESTIMACION_PREVENTIVA: '1399-01',
+  GASTO_ESTIMACION: '5401-01',
 } as const;
 
 export const CUENTAS: CuentaSeed[] = [
@@ -84,6 +86,8 @@ export const CUENTAS: CuentaSeed[] = [
   { cuenta_gl: CTA.CO_INTERESES_E3, nombre: 'Cuentas de Orden - Intereses Devengados Cartera Etapa 3' },
   { cuenta_gl: CTA.CO_IVA_E3, nombre: 'Cuentas de Orden - IVA de Intereses Cartera Etapa 3' },
   { cuenta_gl: CTA.CO_CONTRACUENTA_E3, nombre: 'Cuentas de Orden - Contracuenta Intereses e IVA Etapa 3' },
+  { cuenta_gl: CTA.ESTIMACION_PREVENTIVA, nombre: 'Estimación Preventiva para Riesgos Crediticios (Complementaria de Cartera)' },
+  { cuenta_gl: CTA.GASTO_ESTIMACION, nombre: 'Estimación Preventiva para Riesgos Crediticios (Resultados)' },
 ];
 
 // ─── Eventos ────────────────────────────────────────────────────────────────
@@ -101,6 +105,7 @@ export const EVT = {
   PREPAGO_E3: 'EVT_CR_PREPAGO_E3',
   TRASP_E2: 'EVT_CR_TRASP_E2',
   REGRESO_E2_E1: 'EVT_CR_REGRESO_E2_E1',
+  RESERVA: 'EVT_CR_RESERVA',
 } as const;
 export type CodigoEvento = typeof EVT[keyof typeof EVT];
 
@@ -119,6 +124,7 @@ export const EVENTOS: EventoSeed[] = [
   { codigo: EVT.PREPAGO_E3, evento: 'Liquidación Total en Etapa 3', disparador: 'EN_LINEA' },
   { codigo: EVT.TRASP_E2, evento: 'Traspaso de Etapa 1 a Etapa 2 (Incremento Significativo de Riesgo)', disparador: 'BATCH_EOD' },
   { codigo: EVT.REGRESO_E2_E1, evento: 'Normalización de Etapa 2 a Etapa 1', disparador: 'EN_LINEA' },
+  { codigo: EVT.RESERVA, evento: 'Constitución / Liberación de Estimaciones Preventivas', disparador: 'BATCH_EOD' },
 ];
 
 // ─── Componentes ────────────────────────────────────────────────────────────
@@ -164,6 +170,7 @@ export const CMP = {
   E2_INT_EXIG: 'CR_E2_INT_EXIG',
   E2_IVA_DEV: 'CR_E2_IVA_DEV',
   E2_COMISION: 'CR_E2_COMISION',
+  RESERVA: 'CR_RESERVA',
 } as const;
 export type CodigoComponente = typeof CMP[keyof typeof CMP];
 
@@ -208,6 +215,7 @@ export const COMPONENTES: { codigo: CodigoComponente; nombre: string }[] = [
   { codigo: CMP.E2_INT_EXIG, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: interés exigible' },
   { codigo: CMP.E2_IVA_DEV, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: IVA devengado' },
   { codigo: CMP.E2_COMISION, nombre: 'Crédito - Reclasificación Etapa 1 / Etapa 2: comisión diferida' },
+  { codigo: CMP.RESERVA, nombre: 'Crédito - Estimación preventiva (positivo constituye, negativo libera)' },
 ];
 
 // ─── Plantilla: evento + componente → cargo / abono ─────────────────────────
@@ -303,6 +311,9 @@ export const PLANTILLA: FilaPlantilla[] = [
   f(EVT.REGRESO_E2_E1, CMP.E2_INT_EXIG, CTA.CARTERA_EXIGIBLE_E1, CTA.CARTERA_EXIGIBLE_E2),
   f(EVT.REGRESO_E2_E1, CMP.E2_IVA_DEV, CTA.DEUDORES_IVA_E1, CTA.DEUDORES_IVA_E2),
   f(EVT.REGRESO_E2_E1, CMP.E2_COMISION, CTA.COMISION_ANTICIPADA_E2, CTA.COMISION_ANTICIPADA_E1),
+  // 11. Estimaciones preventivas (B-6): el monto es el ajuste del día con signo;
+  //     positivo constituye (cargo a resultados), negativo libera (asiento inverso).
+  f(EVT.RESERVA, CMP.RESERVA, CTA.GASTO_ESTIMACION, CTA.ESTIMACION_PREVENTIVA),
 ];
 
 /** Par de Etapa 2 de cada cuenta de Etapa 1 (ver encabezado: sustitución en grupos de Etapa 2). */
@@ -505,6 +516,11 @@ export function movimientosCambioEtapa2(evento: typeof EVT.TRASP_E2 | typeof EVT
     [CMP.E2_IVA_DEV, x.ivaDevengado],
     [CMP.E2_COMISION, x.comisionPendiente],
   ]);
+}
+
+/** EVT_CR_RESERVA: ajuste de la estimación preventiva (positivo constituye, negativo libera). */
+export function movimientosReserva(ajuste: number): Movimiento[] {
+  return movs(EVT.RESERVA, [[CMP.RESERVA, ajuste]]);
 }
 
 /**

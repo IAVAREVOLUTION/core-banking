@@ -16,7 +16,7 @@
  * Todo es una propuesta: la pantalla la muestra y el usuario la confirma.
  */
 
-export type TipoCartera = 'CONSUMO' | 'COMERCIAL' | 'VIVIENDA';
+export type TipoCartera = 'CONSUMO' | 'COMERCIAL' | 'COMERCIAL_GOBIERNO' | 'VIVIENDA';
 export type Convencion = 'ACT/360' | 'ACT/365' | '30/360';
 
 export interface PropuestaOriginacion {

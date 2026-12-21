@@ -20,10 +20,16 @@ export interface ResultadoDevengo {
 
 const num = (v: unknown) => parseFloat(String(v ?? 0).replace(/[^0-9.-]/g, '')) || 0;
 
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
 /**
  * Lo pendiente de cada línea de un aviso (Cobranza): monto de la línea menos lo
- * ya pagado a esa línea en J_PAGOS (sin cancelados). Recibe lo leído del
- * servidor al momento de pagar, no lo que la pantalla tenga cargado.
+ * ya pagado en J_PAGOS (sin cancelados). Recibe lo leído del servidor al
+ * momento de pagar, no lo que la pantalla tenga cargado.
+ *
+ * Los pagos ligados a una línea se descuentan de esa línea. Los abonos al aviso
+ * sin línea se descuentan como los aplica Cartera: línea por línea en el orden
+ * de prelación, que es el orden en que se insertaron (id ascendente).
  */
 export function conceptosPendientesAviso(
   avisoId: string | number,
@@ -31,16 +37,29 @@ export function conceptosPendientesAviso(
   pagos: { factura_id?: unknown; detalle_linea_id?: unknown; monto?: unknown; estatus?: unknown }[],
 ): { cve: string; monto: number }[] {
   const pagado = new Map<string, number>();
+  let sinLinea = 0;
   for (const p of pagos ?? []) {
     if (String(p?.factura_id ?? '') !== String(avisoId) || String(p?.estatus ?? '') === 'Cancelado') continue;
-    if (p?.detalle_linea_id == null) continue;
+    if (p?.detalle_linea_id == null || p.detalle_linea_id === '') { sinLinea += num(p.monto); continue; }
     const k = String(p.detalle_linea_id);
     pagado.set(k, (pagado.get(k) ?? 0) + num(p.monto));
   }
-  return (detalle ?? []).map(l => ({
+  const lineas = (detalle ?? []).map((l, i) => ({
+    i, id: l.id,
     cve: String(l.cve_subproducto || ''),
-    monto: Math.round(((num(l.subtotal) || num(l.monto)) - (pagado.get(String(l.id)) ?? 0)) * 100) / 100,
+    monto: r2(Math.max(0, (num(l.subtotal) || num(l.monto)) - (pagado.get(String(l.id)) ?? 0))),
   }));
+  // Orden de prelación = orden de inserción: por id numérico si todos lo son, si no el recibido.
+  const numericos = lineas.every(l => Number.isFinite(Number(l.id)));
+  const enPrelacion = [...lineas].sort((a, b) => (numericos ? Number(a.id) - Number(b.id) : a.i - b.i));
+  let resto = r2(sinLinea);
+  for (const l of enPrelacion) {
+    if (resto <= 0) break;
+    const abono = Math.min(resto, l.monto);
+    l.monto = r2(l.monto - abono);
+    resto = r2(resto - abono);
+  }
+  return lineas.map(({ cve, monto }) => ({ cve, monto }));
 }
 
 export async function notificarPagoDevengo(p: {

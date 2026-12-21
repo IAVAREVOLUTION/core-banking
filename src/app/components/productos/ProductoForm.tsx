@@ -16,6 +16,8 @@ import { toast } from '@/app/lib/notificaciones';
 import { ProductoFormDefaultTab } from './ProductoFormDefaultTab';
 import { CarteraNormativaTab, type CarteraNormativaCaptura } from './tabs/CarteraNormativaTab';
 import { normalizarParametrosCartera, validarParametrosCartera } from '../../../../supabase/functions/_shared/carteraEstado';
+import { normalizarParametrosReserva, validarParametrosReserva } from '../../../../supabase/functions/_shared/reservas';
+import { normalizarParametrosDevengo, validarParametrosDevengo } from '../../../../supabase/functions/_shared/productoDevengo';
 import { AvisosTab } from './tabs/AvisosTab';
 import { CaptacionTab } from './tabs/CaptacionTab';
 import { TasaInversionTab } from './tabs/TasaInversionTab';
@@ -303,7 +305,11 @@ export function ProductoForm({
       }
 
       // Cartera normativa: no se guarda un parámetro inválido (lo usa el cierre diario).
-      const erroresCartera = !isSeguros ? validarParametrosCartera(carteraNormativa) : {};
+      const erroresCartera = !isSeguros
+        ? {
+          ...validarParametrosDevengo(carteraNormativa), ...validarParametrosCartera(carteraNormativa),
+          ...validarParametrosReserva(carteraNormativa),
+        } : {};
       if (Object.keys(erroresCartera).length) {
         setActiveTab('cartera-normativa');
         toast.error('Revise la pestaña Cartera normativa', {
@@ -400,7 +406,12 @@ export function ProductoForm({
         autorizacion: efectivoAutorizacion,
         motorContable: motorContable,
         // Se guarda completo (con defaults) para que el backend no dependa de la UI.
-        ...(!isSeguros ? { carteraNormativa: normalizarParametrosCartera(carteraNormativa) } : {}),
+        ...(!isSeguros ? {
+          carteraNormativa: {
+            ...normalizarParametrosDevengo(carteraNormativa), ...normalizarParametrosCartera(carteraNormativa),
+            ...normalizarParametrosReserva(carteraNormativa),
+          },
+        } : {}),
         plantillas: plantillasRef.current?.getData() || [],
       };
 

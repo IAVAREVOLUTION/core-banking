@@ -14,6 +14,7 @@ export interface SaldosAuxiliar {
   comisionDiferida: number;     // Σ (comision_diferida_neta − comision_amortizada_acum)
   ivaPorTrasladar: number;      // Σ bolsa INTERES.iva_devengado_no_cobrado
   carteraExigible?: number;     // Σ (capital_exigible + interes_exigible)
+  estimacionPreventiva?: number; // Σ reserva_constituida
 }
 
 /** Movimientos del mayor por cuenta (sólo pólizas generadas desde el auxiliar). */
@@ -40,6 +41,8 @@ const RUBROS: { rubro: string; cuentas: string[]; naturaleza: Naturaleza; aux: k
   { rubro: 'Deudores por IVA devengado', cuentas: [CTA.DEUDORES_IVA_E1, CTA.DEUDORES_IVA_E2, CTA.DEUDORES_IVA_E3], naturaleza: 'DEUDORA', aux: 'ivaPorTrasladar' },
   // EVT_CR_EXIGIBLE saca capital e interés de sus cuentas: lo exigible se concilia aparte.
   { rubro: 'Cartera vigente exigible', cuentas: [CTA.CARTERA_EXIGIBLE_E1, CTA.CARTERA_EXIGIBLE_E2], naturaleza: 'DEUDORA', aux: 'carteraExigible' },
+  // EVT_CR_RESERVA: la estimación complementaria debe igualar la suma de reservas constituidas.
+  { rubro: 'Estimación preventiva para riesgos crediticios', cuentas: [CTA.ESTIMACION_PREVENTIVA], naturaleza: 'ACREEDORA', aux: 'estimacionPreventiva' },
 ];
 
 /** Cuentas cuyo saldo consulta el candado. */
@@ -113,7 +116,9 @@ export interface ResumenExigibles {
 export const MAX_DETALLE_EXIGIBLES = 50;
 
 export function resumirCierre(res: ResultadoCredito[]): ResumenCierre {
-  const procesados = res.filter(r => r.dias > 0);
+  // Cerrado hoy: devengó o se evaluó su etapa. Un bullet ya vencido no devenga
+  // (su plan terminó) pero sí cambia de etapa: debe contar y alertar.
+  const procesados = res.filter(r => r.dias > 0 || r.etapa !== undefined);
   const suma = (k: keyof ResultadoCredito) => r2(procesados.reduce((s, r) => s + Number(r[k] || 0), 0));
   return {
     creditosProcesados: procesados.length,

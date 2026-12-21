@@ -28,20 +28,40 @@ describe('pago de Cartera → componentes del devengo', () => {
 import { conceptosPendientesAviso } from './pagoCarteraDevengo';
 
 describe('líneas pendientes de un aviso de Cobranza', () => {
-  it('monto de la línea menos lo pagado a esa línea; ignora otros avisos, cancelados y pagos sin línea', () => {
-    const detalle = [
-      { id: 1, cve_subproducto: 'CAPITAL', subtotal: '100000000.00' },
-      { id: 2, cve_subproducto: 'INTERES', subtotal: '2000000.00' },
-      { id: 3, cve_subproducto: 'IVA_INT', subtotal: null, monto: '$320,000.00' },
-    ];
+  // Líneas en el orden de prelación por omisión (como las inserta Cartera): interés, IVA, capital.
+  const detalle = [
+    { id: 11, cve_subproducto: 'INTERES', subtotal: '2000000.00' },
+    { id: 12, cve_subproducto: 'IVA_INT', subtotal: null, monto: '$320,000.00' },
+    { id: 13, cve_subproducto: 'CAPITAL', subtotal: '100000000.00' },
+  ];
+
+  it('monto de la línea menos lo pagado a esa línea; ignora otros avisos y cancelados', () => {
     const pagos = [
-      { factura_id: 101, detalle_linea_id: 2, monto: '$500,000.00', estatus: 'Aplicado' },
-      { factura_id: 101, detalle_linea_id: 2, monto: '100.00', estatus: 'Cancelado' },
-      { factura_id: 999, detalle_linea_id: 1, monto: '5.00', estatus: 'Aplicado' },
-      { factura_id: 101, detalle_linea_id: null, monto: '7.00', estatus: 'Aplicado' },
+      { factura_id: 101, detalle_linea_id: 11, monto: '$500,000.00', estatus: 'Aplicado' },
+      { factura_id: 101, detalle_linea_id: 11, monto: '100.00', estatus: 'Cancelado' },
+      { factura_id: 999, detalle_linea_id: 13, monto: '5.00', estatus: 'Aplicado' },
+      { factura_id: null, detalle_linea_id: null, monto: '9.00', estatus: 'Aplicado' },   // movimiento del jsonb, sin aviso
     ];
     expect(conceptosPendientesAviso(101, detalle, pagos)).toEqual([
-      { cve: 'CAPITAL', monto: 100_000_000 }, { cve: 'INTERES', monto: 1_500_000 }, { cve: 'IVA_INT', monto: 320_000 },
+      { cve: 'INTERES', monto: 1_500_000 }, { cve: 'IVA_INT', monto: 320_000 }, { cve: 'CAPITAL', monto: 100_000_000 },
+    ]);
+  });
+
+  it('un abono sin línea se descuenta en el orden de prelación: interés, luego IVA, luego capital', () => {
+    const pagos = [{ factura_id: 101, detalle_linea_id: null, monto: '$2,500,000.00', estatus: 'Aplicado' }];
+    expect(conceptosPendientesAviso(101, detalle, pagos)).toEqual([
+      { cve: 'INTERES', monto: 0 }, { cve: 'IVA_INT', monto: 0 }, { cve: 'CAPITAL', monto: 99_820_000 },
+    ]);
+  });
+
+  it('combina pagos con línea y abonos sin línea; nunca deja una línea en negativo', () => {
+    const pagos = [
+      { factura_id: 101, detalle_linea_id: 11, monto: '2000000', estatus: 'Aplicado' },   // interés pagado completo
+      { factura_id: 101, detalle_linea_id: '', monto: '100000', estatus: 'Aplicado' },     // abono sin línea → IVA
+      { factura_id: 101, detalle_linea_id: null, monto: '50000', estatus: 'Cancelado' },   // cancelado: no cuenta
+    ];
+    expect(conceptosPendientesAviso(101, [...detalle].reverse(), pagos)).toEqual([
+      { cve: 'CAPITAL', monto: 100_000_000 }, { cve: 'IVA_INT', monto: 220_000 }, { cve: 'INTERES', monto: 0 },
     ]);
   });
 });

@@ -63,7 +63,8 @@ describe('Originación en devengo', () => {
     };
   });
 
-  it('revisa la propuesta, aplica la tasa editada y origina; en consumo carga UDIs simuladas', async () => {
+  it('revisa la propuesta, aplica la tasa editada y origina; si el producto causa IVA sobre interés real carga UDIs simuladas', async () => {
+    respuestas['/originar'] = { ok: true, regimen_iva: 'INTERES_REAL' };
     act(() => root.render(<OriginacionDevengo fechaOperativa="2026-05-10" />));
     await esperar();
     expect(cont.textContent).toContain('SOL-1');
@@ -85,6 +86,16 @@ describe('Originación en devengo', () => {
       { numero: 2, fechaPago: '2026-06-30', capital: 30000 },   // sin interés: lo calcula el backend
     ]);
     expect(llamadas.find(l => l.ruta === '/udis/mock')!.body).toEqual({ desde: '2026-04-20', hasta: '2026-05-10' });
+  });
+
+  it('con IVA sobre interés nominal (default del producto) no carga UDIs', async () => {
+    respuestas['/originar'] = { ok: true, regimen_iva: 'INTERES_NOMINAL' };
+    act(() => root.render(<OriginacionDevengo fechaOperativa="2026-05-10" />));
+    await esperar();
+    await clic('Revisar');
+    await clic('Originar en devengo');
+    expect(llamadas.some(l => l.ruta === '/originar')).toBe(true);
+    expect(llamadas.some(l => l.ruta === '/udis/mock')).toBe(false);
   });
 
   it('el lote omite las cuentas con errores', async () => {

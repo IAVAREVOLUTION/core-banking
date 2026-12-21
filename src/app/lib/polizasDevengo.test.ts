@@ -1,13 +1,14 @@
 import { describe, it, expect } from 'vitest';
 import seedBase from '../../../supabase/migrations/20261217000100_seed_eventos_contables_credito.sql?raw';
 import seedEtapa2 from '../../../supabase/migrations/20261217000500_etapa2_bullet_reestructura.sql?raw';
+import seedReservas from '../../../supabase/migrations/20261217000700_estimaciones_preventivas.sql?raw';
 
-/** El catálogo se siembra en dos migraciones: la base y la de Etapa 2. */
-const seedSql = `${seedBase}\n${seedEtapa2}`;
+/** El catálogo se siembra en tres migraciones: la base, la de Etapa 2 y la de reservas. */
+const seedSql = `${seedBase}\n${seedEtapa2}\n${seedReservas}`;
 import {
   agruparRenglones, CMP, COMPONENTES, construirPoliza, CTA, CUENTAS, EVENTOS, EVT, fusionarMotorContable,
   movimientosCambioEtapa2, movimientosDevengo, movimientosOriginacion, movimientosPago, movimientosPagoE3, movimientosPrepago, movimientosPrepagoE3,
-  movimientosRehabilitacion, movimientosTraspasoE3,
+  movimientosRehabilitacion, movimientosReserva, movimientosTraspasoE3,
   payloadPoliza, PLANTILLA, plantillaMotorContable,
   type CatalogosContables, type Movimiento, type PartidaPoliza, type RenglonAuxiliar,
 } from '../../../supabase/functions/_shared/polizasDevengo';
@@ -254,5 +255,27 @@ describe('Etapa 2: sustitución de cuentas en construirPoliza', () => {
     });
     const vuelta = saldos(construirPoliza(grupoEtapa(movimientosCambioEtapa2(EVT.REGRESO_E2_E1, x), 2), motor, cuentas).partidas);
     for (const [cta, v] of Object.entries(ida)) expect(vuelta[cta]).toBe(-v);
+  });
+});
+
+describe('EVT_CR_RESERVA', () => {
+  it('constitución: cargo a resultados, abono a la estimación complementaria', () => {
+    const p = polizaDe(movimientosReserva(1_234.56));
+    expect(p.ok).toBe(true);
+    const s = saldos(p.partidas);
+    expect(s[CTA.GASTO_ESTIMACION]).toBe(1_234.56);
+    expect(s[CTA.ESTIMACION_PREVENTIVA]).toBe(-1_234.56);
+  });
+
+  it('liberación (monto negativo): asiento inverso', () => {
+    const p = polizaDe(movimientosReserva(-500));
+    expect(p.ok).toBe(true);
+    const s = saldos(p.partidas);
+    expect(s[CTA.ESTIMACION_PREVENTIVA]).toBe(500);
+    expect(s[CTA.GASTO_ESTIMACION]).toBe(-500);
+  });
+
+  it('ajuste cero no genera movimientos', () => {
+    expect(movimientosReserva(0)).toEqual([]);
   });
 });

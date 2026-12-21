@@ -16,7 +16,7 @@ export async function llamar<T>(ruta: string, body?: unknown): Promise<T> {
       : { method: 'POST', headers: HDR, body: JSON.stringify(body) });
   } catch {
     // Sin respuesta (el navegador lo reporta como CORS): casi siempre la función no está desplegada.
-    throw new Error('No hay respuesta de la Edge Function devengo-normativo. Verifique que esté desplegada en Supabase y que las migraciones 20261217000000-0500 estén aplicadas.');
+    throw new Error('No hay respuesta de la Edge Function devengo-normativo. Verifique que esté desplegada en Supabase y que las migraciones 20261217000000-0700 estén aplicadas.');
   }
   const j = await res.json().catch(() => ({}));
   if (!res.ok) throw Object.assign(new Error(j.error || `HTTP ${res.status}`), { payload: j });

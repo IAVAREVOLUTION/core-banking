@@ -7,7 +7,8 @@
  *   POST /eod/ejecutar          cierre atómico (devengo → exigibles → Etapa 3 → pólizas → candado → fecha + 1)
  *   POST /eod/revertir          deshace el último cierre (pruebas)
  */
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { ESCENARIOS } from '../../../../supabase/functions/_shared/demoGobierno';
 import { toast } from '@/app/lib/notificaciones';
 import { llamar, Spinner } from './devengoApi';
 import { OriginacionDevengo, OperacionesCredito } from './CarteraDevengo';
@@ -47,6 +48,8 @@ interface Estado {
   udi: { valor: number; fuente: string } | null;
   ultimo_cierre: Cierre | null;
   polizas: PolizaVista[];
+  /** Pólizas de operaciones en línea posteriores al último cierre. */
+  polizas_en_linea?: PolizaVista[];
   conciliacion: ConciliacionVista | null;
   historial: { id: string; fecha_operativa: string; estatus: string; creditos_procesados: number; traspasos_e3: number; traspasos_e2?: number }[];
   observacion: ObservacionVista[];
@@ -54,6 +57,22 @@ interface Estado {
   reinicios: ReinicioVista[];
   creditos_activos: number;
   renglones_sin_poliza: number;
+  /** Créditos por cerrar con IVA sobre interés real: sólo entonces el cierre exige UDI. */
+  creditos_interes_real?: number;
+  reservas?: ReservasVista;
+}
+
+/** Estimaciones preventivas (GET /eod/estado → reservas). PI y SP son valores de ejemplo. */
+interface ReservasVista {
+  total: number;
+  por_etapa: { etapa: number; creditos: number; ei: number; reserva: number }[];
+  creditos: {
+    credito_id: string; no_cuenta: string | null; estatus: string; etapa: number;
+    saldo_capital: number; interes_devengado: number; reserva_constituida: number;
+    pi: number | null; severidad: number | null; ei: number | null;
+  }[];
+  ultimo_cierre: { constituido: number; liberado: number } | null;
+  recientes: { fecha: string; credito_id: string; etapa: number; monto: number; referencia: string | null; de_cierre: boolean; no_cuenta: string | null }[];
 }
 
 const EVENTO_NOMBRE: Record<string, string> = {
@@ -63,9 +82,13 @@ const EVENTO_NOMBRE: Record<string, string> = {
   EVT_CR_REGRESO_E2_E1: 'Normalización Etapa 2 → 1',
   EVT_CR_TRASP_E3: 'Traspaso a Etapa 3',
   EVT_CR_REHAB_E1: 'Rehabilitación a Etapa 1',
+  EVT_CR_ORIG: 'Originación',
+  EVT_CR_PAGO_ORD: 'Pago ordinario',
+  EVT_CR_PREPAGO: 'Liquidación anticipada',
   EVT_CR_PAGO_E3: 'Cobro en Etapa 3',
   EVT_CR_PREPAGO_E3: 'Liquidación en Etapa 3',
   EVT_CR_DEV_E3_ORD: 'Devengo Etapa 3 (cuentas de orden)',
+  EVT_CR_RESERVA: 'Estimaciones preventivas',
 };
 
 type Vista = 'EOD' | 'ORIGINACION' | 'OPERACIONES';
@@ -112,6 +135,12 @@ function SimuladorEOD() {
   const [permitirMock, setPermitirMock] = useState(false);
   const [fechaInicial, setFechaInicial] = useState(new Date().toISOString().slice(0, 10));
   const [falla, setFalla] = useState<{ mensaje: string; conciliacion?: ConciliacionVista } | null>(null);
+  // Cierres en lote (pruebas UAT): ejecuta uno por uno hasta `hasta`, inclusive.
+  const [hasta, setHasta] = useState('');
+  const [lote, setLote] = useState<{ actual: string; hechos: number; total: number } | null>(null);
+  const detenerLote = useRef(false);
+  // Precarga de escenarios de prueba / demo (borra los datos del módulo de devengo).
+  const [precarga, setPrecarga] = useState<{ escenario: string; enviando: boolean } | null>(null);
 
   const cargar = useCallback(async () => {
     setCargando(true);
@@ -169,6 +198,53 @@ function SimuladorEOD() {
     }
   };
 
+  const ejecutarHasta = async () => {
+    if (!fecha || !hasta || hasta < fecha) return;
+    const total = Math.round((Date.parse(hasta) - Date.parse(fecha)) / 86_400_000) + 1;
+    setEjecutando(true);
+    setFalla(null);
+    detenerLote.current = false;
+    let actual = fecha, hechos = 0;
+    try {
+      while (actual <= hasta && !detenerLote.current) {
+        setLote({ actual, hechos, total });
+        const r = await llamar<{ fecha_siguiente: string }>('/eod/ejecutar', { fecha: actual, permitir_udi_mock: permitirMock });
+        hechos += 1;
+        actual = r.fecha_siguiente;
+      }
+      toast.success(`${hechos} cierres ejecutados`, { description: `Nueva fecha operativa ${actual}` });
+    } catch (e: any) {
+      setFalla({ mensaje: `Cierre del ${actual}: ${e.message}`, conciliacion: e.payload?.conciliacion });
+      toast.error(`Se detuvo en el cierre del ${actual} (${hechos} aplicados)`, { description: e.message });
+    } finally {
+      setLote(null);
+      setEjecutando(false);
+      await cargar();
+    }
+  };
+
+  const precargar = async () => {
+    if (!precarga) return;
+    setPrecarga({ ...precarga, enviando: true });
+    try {
+      type Respuesta = { ok: boolean; completo: boolean; titulo: string; fecha_operativa: string; creditos: { clave: string; etapa: number; dias_mora_maximo: number; coincide: boolean }[] };
+      // La precarga avanza por tandas (límite de tiempo de la Edge Function): se repite sin reiniciar hasta completar.
+      let r = await llamar<Respuesta>('/seed/demo-gobierno', { escenario: precarga.escenario, reiniciar: true });
+      for (let tanda = 0; !r.completo && tanda < 20; tanda++) {
+        r = await llamar<Respuesta>('/seed/demo-gobierno', { escenario: precarga.escenario });
+      }
+      if (!r.completo) throw new Error('La precarga no terminó en 20 tandas; vuelva a intentarlo.');
+      toast[r.ok ? 'success' : 'warning'](`Escenario precargado: ${r.titulo}`, {
+        description: `Fecha operativa ${r.fecha_operativa} · ${r.creditos.map(c => `${c.clave} E${c.etapa}/${c.dias_mora_maximo}d`).join(' · ')}`,
+      });
+      setPrecarga(null);
+      await cargar();
+    } catch (e: any) {
+      toast.error('No se pudo precargar el escenario', { description: e.message });
+      setPrecarga({ ...precarga, enviando: false });
+    }
+  };
+
   const revertir = async () => {
     setRevirtiendo(true);
     setFalla(null);
@@ -189,8 +265,10 @@ function SimuladorEOD() {
   const cierre = estado?.ultimo_cierre ?? null;
   // Si el cierre falló por el candado, se muestra la conciliación que lo detuvo.
   const conciliacion = falla?.conciliacion ?? estado?.conciliacion ?? null;
-  const udiFaltante = !!fecha && !estado?.udi;
-  const udiEsMock = estado?.udi?.fuente === 'MOCK';
+  // IVA sobre interés nominal (cartera comercial y gubernamental): el cierre no necesita UDI.
+  const udiRequerida = (estado?.creditos_interes_real ?? 1) > 0;
+  const udiFaltante = udiRequerida && !!fecha && !estado?.udi;
+  const udiEsMock = udiRequerida && estado?.udi?.fuente === 'MOCK';
   const puedeEjecutar = !!fecha && !ejecutando && !revirtiendo && !udiFaltante && (!udiEsMock || permitirMock);
 
   if (cargando && !estado) {
@@ -246,8 +324,13 @@ function SimuladorEOD() {
                   {estado.udi.fuente}
                 </span>
               </div>
-            ) : (
+            ) : udiRequerida ? (
               <div className="text-sm text-red-600 mt-1">{fecha ? 'Sin valor para la fecha operativa' : '—'}</div>
+            ) : (
+              <div className="text-sm text-gray-600 mt-1">No requerida</div>
+            )}
+            {!udiRequerida && (
+              <div className="text-[11px] text-gray-500">IVA sobre interés nominal: el cierre no usa UDI.</div>
             )}
             {udiFaltante && (
               <button onClick={cargarUdiSimulada} className="mt-1 text-xs text-blue-600 hover:underline">
@@ -271,15 +354,37 @@ function SimuladorEOD() {
           </div>
 
           <div className="px-5 py-4 flex items-center gap-2 ml-auto">
+            <button onClick={() => setPrecarga({ escenario: 'demo', enviando: false })} disabled={ejecutando || revirtiendo}
+              className="px-3 py-2 text-xs font-medium rounded border border-gray-300 text-gray-700 bg-white hover:bg-gray-50 disabled:opacity-40">
+              Precargar escenario
+            </button>
             <button onClick={() => setConfirmarReverso(true)} disabled={!cierre || ejecutando || revirtiendo}
               className="px-3 py-2 text-xs font-medium rounded border border-gray-300 text-gray-700 bg-white hover:bg-gray-50 disabled:opacity-40">
               Revertir Último Cierre
             </button>
             <button onClick={ejecutar} disabled={!puedeEjecutar}
               className="px-5 py-2.5 text-sm font-semibold rounded bg-[color:var(--theme-primary)] text-white hover:bg-[color:var(--theme-primary-hover)] disabled:opacity-40 flex items-center gap-2">
-              {ejecutando && <Spinner />}
-              {ejecutando ? 'Ejecutando cierre…' : 'Ejecutar Cierre Diario (EOD)'}
+              {ejecutando && !lote && <Spinner />}
+              {ejecutando && !lote ? 'Ejecutando cierre…' : 'Ejecutar Cierre Diario (EOD)'}
             </button>
+          </div>
+          <div className="px-5 py-3 flex items-center gap-2 border-t border-gray-100 w-full text-xs text-gray-600">
+            <span>Pruebas: ejecutar cierres consecutivos hasta</span>
+            <input type="date" value={hasta} min={fecha ?? undefined} onChange={e => setHasta(e.target.value)} aria-label="Ejecutar cierres hasta"
+              className="px-2 py-1 border border-gray-300 rounded font-mono" />
+            {lote ? (
+              <>
+                <Spinner className="h-3 w-3" />
+                <span>Cierre del <strong className="font-mono">{lote.actual}</strong> · {lote.hechos} de {lote.total}</span>
+                <button onClick={() => { detenerLote.current = true; }} className="px-2 py-1 rounded border border-gray-300 hover:bg-gray-50">Detener</button>
+              </>
+            ) : (
+              <button onClick={ejecutarHasta} disabled={!puedeEjecutar || !hasta || !fecha || hasta < fecha}
+                className="px-3 py-1 rounded border border-[color:var(--theme-primary)] text-[color:var(--theme-primary)] hover:bg-gray-50 disabled:opacity-40">
+                Ejecutar cierres hasta
+              </button>
+            )}
+            <span className="text-gray-400">Se detiene en el primer error; cada cierre es una transacción y se puede revertir.</span>
           </div>
         </div>
         {falla && (
@@ -296,8 +401,11 @@ function SimuladorEOD() {
       <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
         <div className="xl:col-span-2"><PanelOperativo cierre={cierre} observacion={estado?.observacion ?? []}
           rehabilitaciones={estado?.rehabilitaciones ?? []} reinicios={estado?.reinicios ?? []} /></div>
-        <div className="xl:col-span-3"><PanelContable polizas={estado?.polizas ?? []} fecha={cierre?.fecha_operativa ?? null} /></div>
+        <div className="xl:col-span-3"><PanelContable polizas={estado?.polizas ?? []} enLinea={estado?.polizas_en_linea ?? []}
+          fecha={cierre?.fecha_operativa ?? null} /></div>
       </div>
+
+      {estado?.reservas && <PanelReservas reservas={estado.reservas} />}
 
       {(estado?.historial?.length ?? 0) > 0 && (
         <details className="border border-gray-200 rounded-lg bg-white text-xs">
@@ -321,6 +429,42 @@ function SimuladorEOD() {
             </tbody>
           </table>
         </details>
+      )}
+
+      {/* ── Precarga de escenario ────────────────────────────────────── */}
+      {precarga && (
+        <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-sm"
+          onClick={() => !precarga.enviando && setPrecarga(null)}>
+          <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg border border-gray-200" onClick={e => e.stopPropagation()}>
+            <div className="px-5 py-3.5 bg-[color:var(--theme-secondary)] rounded-t-xl">
+              <h4 className="text-sm font-bold text-white">Precargar escenario de pruebas o demo</h4>
+            </div>
+            <div className="p-5 text-sm text-gray-700 space-y-3">
+              {ESCENARIOS.map(e => (
+                <label key={e.id} className={`flex gap-2 rounded border px-3 py-2 cursor-pointer ${precarga.escenario === e.id ? 'border-[color:var(--theme-primary)] bg-blue-50' : 'border-gray-200'}`}>
+                  <input type="radio" name="escenario" checked={precarga.escenario === e.id} disabled={precarga.enviando}
+                    onChange={() => setPrecarga({ ...precarga, escenario: e.id })} />
+                  <span>
+                    <span className="font-medium">{e.titulo}</span>
+                    <span className="block text-[11px] text-gray-500">Fecha operativa {e.fecha} · {e.creditos.map(c => c.clave).join(', ')}</span>
+                  </span>
+                </label>
+              ))}
+              <p className="text-xs text-red-700">
+                Borra todos los datos del módulo de devengo (créditos, cierres, auxiliar y sus pólizas). No toca clientes,
+                cuentas, pagos ni UDIs de Cartera. Uso exclusivo de ambientes de prueba y demo. Tarda 1 a 3 minutos.
+              </p>
+            </div>
+            <div className="px-5 py-3 border-t border-gray-100 flex justify-end gap-2">
+              <button onClick={() => setPrecarga(null)} disabled={precarga.enviando}
+                className="px-3 py-1.5 text-xs rounded border border-gray-300 text-gray-700 hover:bg-gray-50">Cancelar</button>
+              <button onClick={precargar} disabled={precarga.enviando}
+                className="px-3 py-1.5 text-xs font-medium rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 flex items-center gap-1.5">
+                {precarga.enviando && <Spinner className="h-3 w-3" />} {precarga.enviando ? 'Precargando…' : 'Borrar y precargar'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* ── Confirmación de reverso ──────────────────────────────────── */}
@@ -609,23 +753,173 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
   );
 }
 
+// ─── Estimaciones preventivas ───────────────────────────────────────────────
+
+const ETAPA_COLOR: Record<number, string> = {
+  1: 'border-emerald-200 bg-emerald-50 text-emerald-900',
+  2: 'border-amber-300 bg-amber-50 text-amber-900',
+  3: 'border-red-200 bg-red-50 text-red-900',
+};
+
+function PanelReservas({ reservas }: { reservas: ReservasVista }) {
+  const activos = reservas.creditos.filter(c => c.estatus === 'ACTIVO');
+  return (
+    <section className="border border-gray-200 rounded-lg bg-white">
+      <header className="px-4 py-2.5 border-b border-gray-100 bg-[color:var(--theme-secondary)] rounded-t-lg flex items-center justify-between gap-3">
+        <div>
+          <h3 className="text-sm font-semibold text-white">Estimaciones preventivas para riesgos crediticios</h3>
+          <p className="text-[11px] text-white/80">Reserva = PI de la etapa × SP × EI · en Etapa 3 el interés devengado al 100 % · cuenta 1399-01</p>
+        </div>
+        <span className="text-[11px] px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 whitespace-nowrap">PI y SP: valores de ejemplo</span>
+      </header>
+      <div className="p-4 space-y-4">
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+          <Metrica etiqueta="Reserva constituida" valor={moneda(reservas.total)} destacada />
+          {reservas.por_etapa.map(e => (
+            <Metrica key={e.etapa} etiqueta={`Etapa ${e.etapa}`} valor={moneda(e.reserva)}
+              nota={`${e.creditos} ${e.creditos === 1 ? 'crédito' : 'créditos'} · EI ${moneda(e.ei)}`} />
+          ))}
+          <Metrica etiqueta="Último cierre" valor={moneda(r2v((reservas.ultimo_cierre?.constituido ?? 0) - (reservas.ultimo_cierre?.liberado ?? 0)))}
+            nota={reservas.ultimo_cierre
+              ? `Constituido ${moneda(reservas.ultimo_cierre.constituido)} · liberado ${moneda(reservas.ultimo_cierre.liberado)}`
+              : 'Sin cierres vigentes'} />
+        </div>
+
+        <div className="grid grid-cols-1 xl:grid-cols-5 gap-4">
+          <div className="xl:col-span-3">
+            <TituloSeccion>Por crédito</TituloSeccion>
+            {activos.length ? (
+              <table className="w-full text-xs">
+                <thead><tr className="text-gray-500 text-left border-b border-gray-100">
+                  <th className="py-1.5 font-medium">Crédito</th><th className="py-1.5 font-medium">Etapa</th>
+                  <th className="py-1.5 font-medium text-right">EI</th><th className="py-1.5 font-medium text-right">PI</th>
+                  <th className="py-1.5 font-medium text-right">SP</th><th className="py-1.5 font-medium text-right">Reserva</th>
+                </tr></thead>
+                <tbody>
+                  {activos.slice(0, MAX_FILAS * 2).map(c => (
+                    <tr key={c.credito_id} className="border-t border-gray-50">
+                      <td className="py-1.5 font-medium text-gray-800">{c.no_cuenta || c.credito_id.slice(0, 8)}</td>
+                      <td className="py-1.5">
+                        <span className={`inline-block rounded border px-1.5 py-px text-[11px] font-semibold ${ETAPA_COLOR[c.etapa] ?? ''}`}>Etapa {c.etapa}</span>
+                      </td>
+                      <td className="py-1.5 text-right font-mono">{c.ei == null ? '—' : moneda(c.ei)}</td>
+                      <td className="py-1.5 text-right font-mono">{c.pi == null ? '—' : `${c.pi} %`}</td>
+                      <td className="py-1.5 text-right font-mono">{c.severidad == null ? '—' : `${c.severidad} %`}</td>
+                      <td className="py-1.5 text-right font-mono font-semibold">{moneda(c.reserva_constituida)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            ) : <div className="text-xs text-gray-400">Sin créditos activos.</div>}
+          </div>
+          <div className="xl:col-span-2">
+            <TituloSeccion>Ajustes recientes (EVT_CR_RESERVA)</TituloSeccion>
+            {reservas.recientes.length ? (
+              <ul className="space-y-1">
+                {reservas.recientes.slice(0, MAX_FILAS * 2).map((a, i) => (
+                  <li key={`${a.credito_id}-${a.fecha}-${i}`} className={`flex items-center justify-between gap-2 rounded border px-3 py-1.5 text-xs ${
+                    a.monto >= 0 ? 'border-amber-300 bg-amber-50' : 'border-emerald-200 bg-emerald-50'}`}>
+                    <span className="text-gray-800">
+                      <span className="font-mono">{a.fecha}</span> · <span className="font-medium">{a.no_cuenta || a.credito_id.slice(0, 8)}</span>
+                      <span className="ml-1.5 text-[11px] text-gray-500">{a.de_cierre ? 'cierre' : 'en línea'}</span>
+                    </span>
+                    <span className={`font-mono font-semibold ${a.monto >= 0 ? 'text-amber-900' : 'text-emerald-800'}`}>
+                      {a.monto >= 0 ? 'Constituye' : 'Libera'} {moneda(Math.abs(a.monto))}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : <div className="text-xs text-gray-400">Aún no hay ajustes: el próximo cierre constituye la reserva inicial.</div>}
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
+
+const r2v = (x: number) => Math.round((x + Number.EPSILON) * 100) / 100;
+
 // ─── Panel contable ─────────────────────────────────────────────────────────
 
-function PanelContable({ polizas, fecha }: { polizas: PolizaVista[]; fecha: string | null }) {
-  const todas = polizas.flatMap(p => p.partidas);
-  const total = sumasIguales(todas);
+/** Renglones de una póliza: folio y evento a la izquierda, partidas y sumas iguales. */
+function filasPoliza(p: PolizaVista) {
+  const partidas = ordenarPartidas(p.partidas);
+  const s = sumasIguales(partidas);
+  return partidas.map((d, i) => {
+    const { componente, cuenta } = partesDescripcion(d.descripcion);
+    const iva = CUENTAS_IVA.has(d.gl_account);
+    const primera = i === 0;
+    return (
+      <tr key={`${p.id}-${i}`} className={`${primera ? 'border-t-2 border-gray-200' : 'border-t border-gray-50'} ${iva ? 'bg-amber-50' : ''}`}>
+        {primera && (
+          <>
+            <td rowSpan={partidas.length} className="px-3 py-1.5 align-top font-mono text-gray-700 bg-white">
+              {p.folio ?? p.id.slice(0, 8)}
+              <div className="text-[11px] text-gray-400">{p.fecha} · E{p.etapa ?? '?'}</div>
+            </td>
+            <td rowSpan={partidas.length} className="px-3 py-1.5 align-top bg-white">
+              <div className="font-mono text-[11px] text-gray-500">{p.event_code}</div>
+              <div className="text-gray-800">{EVENTO_NOMBRE[p.event_code] ?? ''}</div>
+            </td>
+          </>
+        )}
+        <td className={`px-3 py-1.5 ${d.cargo > 0 ? '' : 'pl-7'}`}>
+          <span className="font-mono text-gray-500 mr-1.5">{d.gl_account}</span>
+          <span className={iva ? 'font-semibold text-amber-900' : 'text-gray-800'}>{cuenta}</span>
+          {d.gl_account === CUENTA_IVA_POR_TRASLADAR && (
+            <span className="ml-1.5 text-[11px] px-1 py-0.5 rounded border border-amber-300 text-amber-800">IVA por trasladar</span>
+          )}
+          <div className="text-[11px] text-gray-400">{componente}</div>
+        </td>
+        <td className="px-3 py-1.5 text-right font-mono">{d.cargo > 0 ? moneda(d.cargo) : ''}</td>
+        <td className="px-3 py-1.5 text-right font-mono">{d.abono > 0 ? moneda(d.abono) : ''}</td>
+        {primera && (
+          <td rowSpan={partidas.length} className="px-3 py-1.5 align-top text-center bg-white">
+            <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium border ${s.cuadra ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-red-300 bg-red-50 text-red-700'}`}>
+              {s.cuadra ? 'Cuadra' : 'Descuadre'}
+            </span>
+            <div className="text-[11px] text-gray-500 font-mono mt-1">{moneda(s.cargos)}</div>
+          </td>
+        )}
+      </tr>
+    );
+  });
+}
+
+function TotalPolizas({ etiqueta, polizas }: { etiqueta: string; polizas: PolizaVista[] }) {
+  const t = sumasIguales(polizas.flatMap(p => p.partidas));
+  return (
+    <tr className="border-t-2 border-gray-300 font-semibold">
+      <td colSpan={3} className="px-3 py-2 text-right text-gray-700">{etiqueta}</td>
+      <td className="px-3 py-2 text-right font-mono">{moneda(t.cargos)}</td>
+      <td className="px-3 py-2 text-right font-mono">{moneda(t.abonos)}</td>
+      <td className={`px-3 py-2 text-center ${t.cuadra ? 'text-emerald-700' : 'text-red-700'}`}>
+        {t.cuadra ? 'Sumas iguales' : 'Descuadre'}
+      </td>
+    </tr>
+  );
+}
+
+/**
+ * Pólizas del último cierre y, aparte, las de operaciones en línea registradas
+ * después de él (pagos, rehabilitación, prepago, reestructura, originación).
+ */
+function PanelContable({ polizas, enLinea, fecha }: { polizas: PolizaVista[]; enLinea: PolizaVista[]; fecha: string | null }) {
+  const vacio = polizas.length === 0 && enLinea.length === 0;
   return (
     <section className="border border-gray-200 rounded-lg bg-white h-full">
       <header className="px-4 py-2.5 border-b border-gray-100 bg-[color:var(--theme-secondary)] rounded-t-lg flex items-center justify-between">
         <div>
-          <h3 className="text-sm font-semibold text-white">Panel Contable — Pólizas del cierre</h3>
-          <p className="text-[11px] text-white/80">{fecha ? `${polizas.length} pólizas · Fecha + Producto + Moneda + Etapa + Evento` : 'Sin pólizas'}</p>
+          <h3 className="text-sm font-semibold text-white">Panel Contable — Pólizas del cierre y en línea</h3>
+          <p className="text-[11px] text-white/80">
+            {fecha ? `${polizas.length} del cierre · ${enLinea.length} en línea · Fecha + Producto + Moneda + Etapa + Evento` : 'Sin pólizas'}
+          </p>
         </div>
         <span className="flex items-center gap-1.5 text-[11px] text-white/90">
           <span className="inline-block h-3 w-3 rounded-sm bg-amber-200 border border-amber-300" /> Cuentas de IVA
         </span>
       </header>
-      {polizas.length === 0 ? (
+      {vacio ? (
         <div className="p-8 text-center text-xs text-gray-400">El cierre no generó pólizas.</div>
       ) : (
         <div className="max-h-[560px] overflow-y-auto">
@@ -641,63 +935,26 @@ function PanelContable({ polizas, fecha }: { polizas: PolizaVista[]; fecha: stri
               </tr>
             </thead>
             <tbody>
-              {polizas.map(p => {
-                const partidas = ordenarPartidas(p.partidas);
-                const s = sumasIguales(partidas);
-                return partidas.map((d, i) => {
-                  const { componente, cuenta } = partesDescripcion(d.descripcion);
-                  const iva = CUENTAS_IVA.has(d.gl_account);
-                  const primera = i === 0;
-                  return (
-                    <tr key={`${p.id}-${i}`} className={`${primera ? 'border-t-2 border-gray-200' : 'border-t border-gray-50'} ${iva ? 'bg-amber-50' : ''}`}>
-                      {primera && (
-                        <>
-                          <td rowSpan={partidas.length} className="px-3 py-1.5 align-top font-mono text-gray-700 bg-white">
-                            {p.folio ?? p.id.slice(0, 8)}
-                            <div className="text-[11px] text-gray-400">{p.fecha} · E{p.etapa ?? '?'}</div>
-                          </td>
-                          <td rowSpan={partidas.length} className="px-3 py-1.5 align-top bg-white">
-                            <div className="font-mono text-[11px] text-gray-500">{p.event_code}</div>
-                            <div className="text-gray-800">{EVENTO_NOMBRE[p.event_code] ?? ''}</div>
-                          </td>
-                        </>
-                      )}
-                      <td className={`px-3 py-1.5 ${d.cargo > 0 ? '' : 'pl-7'}`}>
-                        <span className="font-mono text-gray-500 mr-1.5">{d.gl_account}</span>
-                        <span className={iva ? 'font-semibold text-amber-900' : 'text-gray-800'}>{cuenta}</span>
-                        {d.gl_account === CUENTA_IVA_POR_TRASLADAR && (
-                          <span className="ml-1.5 text-[11px] px-1 py-0.5 rounded border border-amber-300 text-amber-800">IVA por trasladar</span>
-                        )}
-                        <div className="text-[11px] text-gray-400">{componente}</div>
-                      </td>
-                      <td className="px-3 py-1.5 text-right font-mono">{d.cargo > 0 ? moneda(d.cargo) : ''}</td>
-                      <td className="px-3 py-1.5 text-right font-mono">{d.abono > 0 ? moneda(d.abono) : ''}</td>
-                      {primera && (
-                        <td rowSpan={partidas.length} className="px-3 py-1.5 align-top text-center bg-white">
-                          <span className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-medium border ${s.cuadra ? 'border-emerald-300 bg-emerald-50 text-emerald-700' : 'border-red-300 bg-red-50 text-red-700'}`}>
-                            {s.cuadra ? 'Cuadra' : 'Descuadre'}
-                          </span>
-                          <div className="text-[11px] text-gray-500 font-mono mt-1">{moneda(s.cargos)}</div>
-                        </td>
-                      )}
-                    </tr>
-                  );
-                });
-              })}
+              {polizas.length > 0 && <TituloGrupo>Pólizas del cierre{fecha ? ` del ${fecha}` : ''}</TituloGrupo>}
+              {polizas.flatMap(filasPoliza)}
+              {polizas.length > 0 && <TotalPolizas etiqueta="Total del cierre" polizas={polizas} />}
+              {enLinea.length > 0 && (
+                <TituloGrupo>Operaciones en línea después del cierre (pagos, rehabilitación, prepago, reestructura)</TituloGrupo>
+              )}
+              {enLinea.flatMap(filasPoliza)}
+              {enLinea.length > 0 && <TotalPolizas etiqueta="Total en línea" polizas={enLinea} />}
             </tbody>
-            <tfoot className="sticky bottom-0 bg-gray-50">
-              <tr className="border-t-2 border-gray-300 font-semibold">
-                <td colSpan={3} className="px-3 py-2 text-right text-gray-700">Total del cierre</td>
-                <td className="px-3 py-2 text-right font-mono">{moneda(total.cargos)}</td>
-                <td className="px-3 py-2 text-right font-mono">{moneda(total.abonos)}</td>
-                <td className={`px-3 py-2 text-center ${total.cuadra ? 'text-emerald-700' : 'text-red-700'}`}>
-                  {total.cuadra ? 'Sumas iguales' : 'Descuadre'}
-                </td>
-              </tr>
-            </tfoot>
           </table>
         </div>
       )}
     </section>
+  );
+}
+
+function TituloGrupo({ children }: { children: ReactNode }) {
+  return (
+    <tr className="border-t-2 border-gray-300 bg-gray-100">
+      <td colSpan={6} className="px-3 py-1.5 text-[11px] font-semibold uppercase text-gray-700">{children}</td>
+    </tr>
   );
 }

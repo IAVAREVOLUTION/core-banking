@@ -79,14 +79,18 @@ function cuerpoOriginar(p: Propuesta) {
   };
 }
 
-/** Origina y, si es consumo (IVA sobre interés real), carga UDIs simuladas desde el desembolso − 10 días. */
+/**
+ * Origina con la base de IVA del producto (por omisión interés nominal). Sólo si el
+ * producto causa IVA sobre interés real carga UDIs simuladas desde el desembolso − 10 días.
+ */
 async function originar(p: Propuesta, hastaUdi: string | null) {
-  await llamar('/originar', cuerpoOriginar(p));
-  if (p.tipo_cartera === 'CONSUMO') {
+  const r = await llamar<{ regimen_iva?: string }>('/originar', cuerpoOriginar(p));
+  if (r?.regimen_iva === 'INTERES_REAL') {
     const desde = sumarDias(p.fecha_desembolso, -10);
     const hasta = hastaUdi && hastaUdi > p.fecha_desembolso ? hastaUdi : p.fecha_desembolso;
     await llamar('/udis/mock', { desde, hasta });
   }
+  return r?.regimen_iva ?? null;
 }
 
 // ═══ Originación ═══════════════════════════════════════════════════════════
@@ -277,9 +281,9 @@ function DetallePropuesta({ id, fechaOperativa, onOriginada }: { id: string; fec
     if (!(tasa > 0)) { toast.error('Capture una tasa anual mayor a cero'); return; }
     setEnviando(true);
     try {
-      await originar({ ...p, tasa_nominal_anual: tasa }, fechaOperativa);
+      const regimen = await originar({ ...p, tasa_nominal_anual: tasa }, fechaOperativa);
       toast.success('Crédito originado en devengo', {
-        description: p.tipo_cartera === 'CONSUMO' ? 'Se cargaron UDIs simuladas para el IVA sobre interés real' : undefined,
+        description: regimen === 'INTERES_REAL' ? 'Se cargaron UDIs simuladas para el IVA sobre interés real' : 'IVA sobre interés nominal (16 %)',
       });
       onOriginada();
     } catch (e: any) {
@@ -311,8 +315,9 @@ function DetallePropuesta({ id, fechaOperativa, onOriginada }: { id: string; fec
             </Campo>
             <Campo etiqueta="Tipo de cartera">
               <select value={p.tipo_cartera} className={INPUT} onChange={e => setP({ ...p, tipo_cartera: e.target.value as TipoCartera })}>
-                <option value="CONSUMO">Consumo (IVA s/ interés real)</option>
-                <option value="COMERCIAL">Comercial (IVA s/ interés nominal)</option>
+                <option value="COMERCIAL_GOBIERNO">Comercial — Gobierno (Estados, Municipios, APP)</option>
+                <option value="COMERCIAL">Comercial</option>
+                <option value="CONSUMO">Consumo</option>
                 <option value="VIVIENDA">Vivienda (exento)</option>
               </select>
             </Campo>
@@ -502,7 +507,7 @@ export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
               const activo = c.estatus === 'ACTIVO';
               return (
                 <tr key={c.credito_id} className="border-t border-gray-100 align-top">
-                  <td className="px-3 py-1.5 font-mono">{c.no_cuenta ?? c.credito_id.slice(0, 8)}</td>
+                  <td className="px-3 py-1.5 font-mono">{c.no_cuenta || c.credito_id.slice(0, 8)}</td>
                   <td className="px-3 py-1.5">{c.producto ?? '—'}<div className="text-gray-400">{c.tipo_cartera}</div></td>
                   <td className="px-3 py-1.5">
                     <span className="font-semibold">Etapa {c.etapa}</span> · {c.estatus}
@@ -585,7 +590,7 @@ function ModalPago({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () => void;
   const { enviando, ejecutar } = useOperacion(onHecho);
   const total = Math.round((m.capital + m.interes + m.iva_interes) * 100) / 100;
   return (
-    <Modal titulo={`Pago ordinario · ${c.no_cuenta ?? ''}`} onCerrar={onCerrar}>
+    <Modal titulo={`Pago ordinario · ${c.no_cuenta || c.credito_id.slice(0, 8)}`} onCerrar={onCerrar}>
       <p className="text-xs text-gray-500">Fecha valor {c.fecha_valor} · cuotas exigibles {c.exigible.cuotas.join(', ')}</p>
       {(['capital', 'interes', 'iva_interes'] as const).map(k => (
         <Campo key={k} etiqueta={k === 'iva_interes' ? 'IVA del interés' : k === 'interes' ? 'Interés' : 'Capital'}>
@@ -608,7 +613,7 @@ function ModalPago({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () => void;
 function ModalPrepago({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () => void; onHecho: () => void }) {
   const { enviando, ejecutar } = useOperacion(onHecho);
   return (
-    <Modal titulo={`Liquidación anticipada · ${c.no_cuenta ?? ''}`} onCerrar={onCerrar}>
+    <Modal titulo={`Liquidación anticipada · ${c.no_cuenta || c.credito_id.slice(0, 8)}`} onCerrar={onCerrar}>
       <p>
         Se liquidará el crédito al <strong className="font-mono">{c.fecha_valor}</strong>: capital {moneda(c.saldo_capital)} más
         intereses e IVA devengados a esa fecha; la comisión pendiente de diferir se reconoce completa.
@@ -633,7 +638,7 @@ function ModalReestructura({ c, onCerrar, onHecho }: { c: Credito; onCerrar: () 
   const calendario = plazo > 0 ? calendarioCapitalIgual(c.saldo_capital, plazo, primera) : [];
   const valido = plazo > 0 && primera > c.fecha_valor;
   return (
-    <Modal titulo={`Reestructura · ${c.no_cuenta ?? ''}`} onCerrar={onCerrar}>
+    <Modal titulo={`Reestructura · ${c.no_cuenta || c.credito_id.slice(0, 8)}`} onCerrar={onCerrar}>
       <p className="text-xs text-gray-500">
         Fecha {c.fecha_valor} · saldo {moneda(c.saldo_capital)} · Etapa {c.etapa}.
         Las cuotas no pagadas se sustituyen; los intereses e IVA devengados se arrastran a la primera cuota nueva.

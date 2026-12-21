@@ -161,17 +161,18 @@ describe('candado de conciliación (simulación de 75 cierres)', () => {
 
 describe('conciliar()', () => {
   it('respeta la naturaleza de cada cuenta', () => {
-    const c = conciliar({ interesDevengado: 100, comisionDiferida: 50, ivaPorTrasladar: 16, carteraExigible: 1_250 }, [
+    const c = conciliar({ interesDevengado: 100, comisionDiferida: 50, ivaPorTrasladar: 16, carteraExigible: 1_250, estimacionPreventiva: 300 }, [
       { gl_account: CTA.INT_DEV_E1, debe: 80, haber: 0 },
       { gl_account: CTA.INT_DEV_E3, debe: 20, haber: 0 },
       { gl_account: CTA.COMISION_ANTICIPADA_E1, debe: 10, haber: 60 },
       { gl_account: CTA.IVA_POR_TRASLADAR, debe: 0, haber: 16 },
       { gl_account: CTA.DEUDORES_IVA_E1, debe: 16, haber: 0 },
       { gl_account: CTA.CARTERA_EXIGIBLE_E1, debe: 1_500, haber: 250 },
+      { gl_account: CTA.ESTIMACION_PREVENTIVA, debe: 100, haber: 400 },
       { gl_account: CTA.BANCOS, debe: 999, haber: 0 },   // fuera del candado
     ]);
     expect(c.cuadra).toBe(true);
-    expect(c.rubros.map(r => r.contabilidad)).toEqual([100, 50, 16, 16, 1_250]);
+    expect(c.rubros.map(r => r.contabilidad)).toEqual([100, 50, 16, 16, 1_250, 300]);
     expect(CUENTAS_CONCILIACION).not.toContain(CTA.BANCOS);
   });
 
@@ -187,7 +188,7 @@ describe('conciliar()', () => {
 });
 
 describe('resumirCierre() y folios', () => {
-  it('suma sólo créditos con días devengados y detecta traspasos a Etapa 2 y 3', () => {
+  it('suma los créditos cerrados hoy y detecta traspasos a Etapa 2 y 3 (también de un bullet que ya no devenga)', () => {
     const r = resumirCierre([
       { credito_id: 'a', dias: 1, etapa_anterior: 1, etapa: 1, interes_nominal: 10.005, amortizacion_comision: 1, iva_balance: 1.6 },
       { credito_id: 'e', dias: 1, etapa_anterior: 1, etapa: 2, dias_mora: 30, etiquetas: ['REESTRUCTURADO'] },
@@ -195,18 +196,24 @@ describe('resumirCierre() y folios', () => {
         criterio_e3: { criterio: 'CUOTAS_VENCIDAS', cuotas_vencidas: 3 },
         exigibles: [{ numero: 3, monto: 1_160, capital: 1_000, interes: 0, dias_atraso: 1 }] },
       { credito_id: 'c', dias: 0 },
+      // Bullet vencido: ya no devenga (dias 0) pero hoy cae a Etapa 3 → cuenta y alerta.
+      { credito_id: 'f', dias: 0, etapa_anterior: 2, etapa: 3, dias_mora: 30,
+        criterio_e3: { criterio: 'DIAS_MORA', dias_mora_principal: 30, dias_mora_intereses: 30 } },
       { credito_id: 'd', dias: 1, exigibles: [
         { numero: 1, monto: 500, capital: 400, interes: 50, dias_atraso: 1 },
         { numero: 2, monto: 2_000.005, capital: 1_800, interes: 100, dias_atraso: 1 },
       ] },
     ]);
-    expect(r.creditosProcesados).toBe(4);
+    expect(r.creditosProcesados).toBe(5);
     expect(r.interesNominal).toBe(10.01);
     expect(r.ivaDevengado).toBe(1.6);
     expect(r.ivaCuentasOrden).toBe(0.8);
     expect(r.traspasosE3).toEqual([{
       credito_id: 'b', dias_mora: 91, etapa_anterior: 2, criterio: 'CUOTAS_VENCIDAS', cuotas_vencidas: 3,
       dias_mora_principal: null, dias_mora_intereses: null, etiquetas: [],
+    }, {
+      credito_id: 'f', dias_mora: 30, etapa_anterior: 2, criterio: 'DIAS_MORA', cuotas_vencidas: null,
+      dias_mora_principal: 30, dias_mora_intereses: 30, etiquetas: [],
     }]);
     expect(r.traspasosE2).toEqual([{ credito_id: 'e', dias_mora: 30, etiquetas: ['REESTRUCTURADO'] }]);
     // Cuotas que pasaron a exigible: total por cuota y por contrato, detalle del mayor monto al menor.
