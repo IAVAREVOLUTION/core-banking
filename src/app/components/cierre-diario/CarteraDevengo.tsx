@@ -11,11 +11,15 @@
  *   POST /pago-ordinario | /prepago | /reestructurar
  *   GET  /pago-cartera/pendientes       pagos de Cartera aún no cobrados en el devengo
  *   POST /pago-cartera/reintentar       { id? }
+ *
+ * EstadoDevengoCredito: la misma situación y operaciones de un crédito, para la pestaña
+ * Default de Cartera Banca de Desarrollo.
  */
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { toast } from '@/app/lib/notificaciones';
 import { moneda } from '@/app/lib/cierreDiarioVista';
 import { llamar, Spinner } from './devengoApi';
+import { abrirCreditoEnCartera } from '@/app/lib/navegacionCartera';
 
 type TipoCartera = 'CONSUMO' | 'COMERCIAL' | 'VIVIENDA';
 type Convencion = 'ACT/360' | 'ACT/365' | '30/360';
@@ -507,7 +511,13 @@ export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
               const activo = c.estatus === 'ACTIVO';
               return (
                 <tr key={c.credito_id} className="border-t border-gray-100 align-top">
-                  <td className="px-3 py-1.5 font-mono">{c.no_cuenta || c.credito_id.slice(0, 8)}</td>
+                  <td className="px-3 py-1.5 font-mono">
+                    <button type="button" onClick={() => abrirCreditoEnCartera(c.credito_id)}
+                      title="Ver el detalle en Cartera Banca de Desarrollo"
+                      className="text-[color:var(--theme-link)] hover:underline font-mono text-left">
+                      {c.no_cuenta || c.credito_id.slice(0, 8)}
+                    </button>
+                  </td>
                   <td className="px-3 py-1.5">{c.producto ?? '—'}<div className="text-gray-400">{c.tipo_cartera}</div></td>
                   <td className="px-3 py-1.5">
                     <span className="font-semibold">Etapa {c.etapa}</span> · {c.estatus}
@@ -549,9 +559,106 @@ export function OperacionesCredito({ onCambio }: { onCambio?: () => void }) {
           </tbody>
         </table>
       </div>
-      {accion?.tipo === 'PAGO' && <ModalPago c={accion.credito} onCerrar={() => setAccion(null)} onHecho={terminar} />}
-      {accion?.tipo === 'PREPAGO' && <ModalPrepago c={accion.credito} onCerrar={() => setAccion(null)} onHecho={terminar} />}
-      {accion?.tipo === 'REESTRUCTURA' && <ModalReestructura c={accion.credito} onCerrar={() => setAccion(null)} onHecho={terminar} />}
+      <ModalesAccion accion={accion} onCerrar={() => setAccion(null)} onHecho={terminar} />
+    </div>
+  );
+}
+
+function ModalesAccion({ accion, onCerrar, onHecho }: { accion: Accion | null; onCerrar: () => void; onHecho: () => void }) {
+  if (!accion) return null;
+  if (accion.tipo === 'PAGO') return <ModalPago c={accion.credito} onCerrar={onCerrar} onHecho={onHecho} />;
+  if (accion.tipo === 'PREPAGO') return <ModalPrepago c={accion.credito} onCerrar={onCerrar} onHecho={onHecho} />;
+  return <ModalReestructura c={accion.credito} onCerrar={onCerrar} onHecho={onHecho} />;
+}
+
+function Dato({ etiqueta, children }: { etiqueta: string; children: React.ReactNode }) {
+  return (
+    <div className="min-w-0">
+      <div className="text-[11px] uppercase tracking-wide text-gray-500">{etiqueta}</div>
+      <div className="text-xs text-gray-900 font-medium mt-0.5">{children}</div>
+    </div>
+  );
+}
+
+/**
+ * Situación del crédito en el devengo normativo (Cierre Diario) y sus operaciones:
+ * lo mismo que su renglón en Operaciones de crédito. Sin originar en el devengo → aviso.
+ */
+export function EstadoDevengoCredito({ creditoId, soloLectura = false }: { creditoId: string; soloLectura?: boolean }) {
+  const [c, setC] = useState<Credito | null | undefined>(undefined);
+  const [error, setError] = useState<string | null>(null);
+  const [accion, setAccion] = useState<Accion | null>(null);
+
+  const cargar = useCallback(async () => {
+    try {
+      const r = await llamar<{ creditos: Credito[] }>('/creditos');
+      setC(r.creditos.find(x => x.credito_id === creditoId) ?? null);
+      setError(null);
+    } catch (e: any) {
+      setError(e.message);
+      setC(null);
+    }
+  }, [creditoId]);
+  useEffect(() => { cargar(); }, [cargar]);
+
+  const terminar = () => { setAccion(null); cargar(); };
+  const activo = c?.estatus === 'ACTIVO';
+
+  return (
+    <div>
+      <div className="bg-primary-tint-theme px-3 py-2 mb-3 text-sm font-medium text-gray-800 border-l-4 border-primary-theme flex items-center justify-between">
+        <span>Situación en el devengo normativo (Cierre Diario)</span>
+        <button onClick={cargar} className="text-xs font-normal text-blue-600 hover:text-blue-800">Actualizar</button>
+      </div>
+      {c === undefined ? (
+        <div className="text-xs text-gray-400 flex items-center gap-2"><Spinner className="h-3 w-3" /> Cargando…</div>
+      ) : error ? (
+        <div className="text-xs text-red-700">No se pudo leer el devengo: {error}</div>
+      ) : !c ? (
+        <div className="text-xs text-gray-500">Este crédito no está originado en el módulo de devengo (Cierre Diario → Originación en devengo).</div>
+      ) : (
+        <div className="flex flex-col lg:flex-row gap-4 lg:items-start">
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-x-6 gap-y-3 flex-1">
+            <Dato etiqueta="Etapa">Etapa {c.etapa} · {c.estatus}</Dato>
+            <Dato etiqueta="Observaciones">
+              {c.sub_estatus_cartera && c.sub_estatus_cartera !== 'NORMAL'
+                ? <>{c.sub_estatus_cartera}{c.requeridos ? ` ${c.contador_pago_sostenido ?? 0}/${c.requeridos}` : ''}</>
+                : 'Normal'}
+              {c.etiquetas.length > 0 && (
+                <span className="ml-1 inline-flex gap-1">
+                  {c.etiquetas.map(t => (
+                    <span key={t} className={`px-1 rounded border text-[11px] ${t === 'BULLET' ? 'border-violet-300 bg-violet-50 text-violet-700' : 'border-orange-300 bg-orange-50 text-orange-700'}`}>{t}</span>
+                  ))}
+                </span>
+              )}
+            </Dato>
+            <Dato etiqueta="Días de mora">
+              <span className={(c.dias_mora_maximo ?? 0) > 0 ? 'text-red-600' : ''}>{c.dias_mora_maximo ?? 0}</span>
+            </Dato>
+            <Dato etiqueta="Saldo capital"><span className="font-mono">{moneda(c.saldo_capital)}</span></Dato>
+            <Dato etiqueta="Fecha valor"><span className="font-mono">{c.fecha_valor}</span></Dato>
+            <Dato etiqueta="Exigible">
+              {c.exigible.total > 0
+                ? <span className="font-mono text-red-700">{moneda(c.exigible.total)} <span className="text-gray-400">· cuotas {c.exigible.cuotas.join(', ')}</span></span>
+                : <span className="text-gray-400">—</span>}
+            </Dato>
+            <Dato etiqueta="Siguiente cuota">
+              {c.siguiente
+                ? <span className="font-mono">#{c.siguiente.numero} {c.siguiente.fecha_vencimiento} · {moneda(c.siguiente.total)}</span>
+                : '—'}
+            </Dato>
+            <Dato etiqueta="Cuotas pendientes"><span className="font-mono">{c.cuotas_pendientes}</span></Dato>
+          </div>
+          {activo && !soloLectura && (
+            <div className="flex lg:flex-col gap-1 lg:items-stretch">
+              <button disabled={c.exigible.total <= 0} onClick={() => setAccion({ tipo: 'PAGO', credito: c })} className={BTN_SECUNDARIO}>Pagar exigible</button>
+              <button onClick={() => setAccion({ tipo: 'PREPAGO', credito: c })} className={BTN_SECUNDARIO}>Liquidar (prepago)</button>
+              <button onClick={() => setAccion({ tipo: 'REESTRUCTURA', credito: c })} className={BTN_SECUNDARIO}>Reestructurar</button>
+            </div>
+          )}
+        </div>
+      )}
+      <ModalesAccion accion={accion} onCerrar={() => setAccion(null)} onHecho={terminar} />
     </div>
   );
 }
@@ -567,14 +674,39 @@ function Modal({ titulo, children, onCerrar }: { titulo: string; children: React
   );
 }
 
+/** Lo que la operación dejó en Cartera Banca de Desarrollo (respuesta del devengo). */
+type CarteraOperacion = { error: string } | {
+  pago?: { aplicado?: number; avisos?: number; liquidacion?: { total: number } | null;
+           cuenta_eje?: { saldoFinal?: number } | null } | null;
+  tabla_reescrita?: boolean;
+} | null;
+
+export function textoCartera(cb: CarteraOperacion | undefined): string | undefined {
+  if (!cb || 'error' in cb) return undefined;
+  const partes: string[] = [];
+  const p = cb.pago;
+  if (p?.aplicado) {
+    partes.push(`Cartera: ${moneda(p.aplicado)} aplicados a ${p.avisos ?? 0} aviso(s)`);
+    if (p.liquidacion) partes.push(`aviso de liquidación ${moneda(p.liquidacion.total)}`);
+    if (p.cuenta_eje) partes.push(`cuenta EJE: abono y cargo, saldo ${moneda(p.cuenta_eje.saldoFinal)}`);
+  }
+  if (cb.tabla_reescrita) partes.push('Amortizaciones con el calendario nuevo');
+  return partes.length ? partes.join(' · ') : undefined;
+}
+
 /** Ejecuta la operación con aviso y manejo de error uniforme. */
 function useOperacion(onHecho: () => void) {
   const [enviando, setEnviando] = useState(false);
   const ejecutar = async (ruta: string, body: unknown, exito: string) => {
     setEnviando(true);
     try {
-      await llamar(ruta, body);
-      toast.success(exito);
+      const r = await llamar<{ cartera_banca_desarrollo?: CarteraOperacion }>(ruta, body);
+      const cb = r?.cartera_banca_desarrollo;
+      if (cb && 'error' in cb) {
+        toast.warning(exito, { description: `El devengo quedó aplicado, pero Cartera no se actualizó: ${cb.error}` });
+      } else {
+        toast.success(exito, { description: textoCartera(cb) });
+      }
       onHecho();
     } catch (e: any) {
       toast.error('La operación no se aplicó', { description: e.message });

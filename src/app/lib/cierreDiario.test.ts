@@ -13,7 +13,7 @@ import {
   conciliar, CUENTAS_CONCILIACION, EVENTOS_EOD, folioEod, resumirCierre, type SaldoCuentaGL,
 } from '../../../supabase/functions/_shared/cierreDiario';
 import {
-  fechaLarga, ordenarPartidas, partesDescripcion, progresoPagoSostenido, semaforo, sumasIguales, textoCriterioE3,
+  desgloseExigible, fechaLarga, ordenarPartidas, partesDescripcion, progresoPagoSostenido, semaforo, sumasIguales, textoCriterioE3,
   type PartidaVista,
 } from './cierreDiarioVista';
 
@@ -200,7 +200,7 @@ describe('resumirCierre() y folios', () => {
       { credito_id: 'f', dias: 0, etapa_anterior: 2, etapa: 3, dias_mora: 30,
         criterio_e3: { criterio: 'DIAS_MORA', dias_mora_principal: 30, dias_mora_intereses: 30 } },
       { credito_id: 'd', dias: 1, exigibles: [
-        { numero: 1, monto: 500, capital: 400, interes: 50, dias_atraso: 1 },
+        { numero: 1, monto: 500, capital: 400, interes: 50, dias_atraso: 1, pendiente: { capital: 400, interes: 50, iva: 50 } },
         { numero: 2, monto: 2_000.005, capital: 1_800, interes: 100, dias_atraso: 1 },
       ] },
     ]);
@@ -219,6 +219,9 @@ describe('resumirCierre() y folios', () => {
     // Cuotas que pasaron a exigible: total por cuota y por contrato, detalle del mayor monto al menor.
     expect(r.exigibles).toMatchObject({ cuotas: 3, contratos: 2, monto: 3_660.01 });
     expect(r.exigibles.detalle.map(d => `${d.credito_id}-${d.numero}`)).toEqual(['d-2', 'b-3', 'd-1']);
+    // Desglose de lo que paga el cliente (sin `pendiente`: el resto del monto es IVA) y lo que reclasifica la póliza.
+    expect(r.exigibles.desglose).toEqual({ capital: 3_200, interes: 150, iva: 310.01 });
+    expect(r.exigibles.reclasificado).toEqual({ capital: 3_200, interes: 150, total: 3_350 });
   });
 
   it('folio EOD-aaaammdd-nnn', () => {
@@ -261,5 +264,22 @@ describe('vista del ciclo de cartera', () => {
     expect(textoCriterioE3({ criterio: 'DIAS_MORA', dias_mora: 90, cuotas_vencidas: 3 })).toBe('Umbral de días · 90 días de mora');
     expect(textoCriterioE3({ criterio: 'AMBOS', dias_mora: 31, cuotas_vencidas: 1 })).toBe('Lo que ocurra primero · 31 días de mora, 1 cuota vencida');
     expect(textoCriterioE3({ dias_mora: 91 })).toBe('91 días de mora');
+  });
+});
+
+describe('desgloseExigible()', () => {
+  const cuota = { credito_id: 'c2', no_cuenta: 'UAT-C2-COMPER12', numero: 2, monto: 9_032.26, capital: 7_963.73, interes: 921.15, dias_atraso: 1 };
+  it('cierre sin desglose guardado: el IVA es el resto del monto (UAT Caso 2, 14-mar)', () => {
+    expect(desgloseExigible({ cuotas: 1, contratos: 1, monto: 9_032.26, detalle: [cuota] })).toEqual({
+      desglose: { capital: 7_963.73, interes: 921.15, iva: 147.38 },
+      reclasificado: { capital: 7_963.73, interes: 921.15, total: 8_884.88 },
+    });
+  });
+  it('usa el guardado; sin dato confiable (Etapa 3 o detalle truncado) → null', () => {
+    const guardado = { desglose: { capital: 1, interes: 2, iva: 3 }, reclasificado: { capital: 1, interes: 2, total: 3 } };
+    expect(desgloseExigible({ cuotas: 1, contratos: 1, monto: 6, detalle: [cuota], ...guardado })).toEqual(guardado);
+    expect(desgloseExigible({ cuotas: 1, contratos: 1, monto: 9_032.26, detalle: [{ ...cuota, capital: 0, interes: 0 }] })).toBeNull();
+    expect(desgloseExigible({ cuotas: 2, contratos: 1, monto: 9_032.26, detalle: [cuota] })).toBeNull();
+    expect(desgloseExigible(null)).toBeNull();
   });
 });

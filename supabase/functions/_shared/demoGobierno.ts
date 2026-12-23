@@ -24,7 +24,40 @@ export interface ProductoSeed {
   sublinea: string;
   /** J_PRODUCTOS.data.carteraNormativa (devengo + criterio B-6 + reservas de ejemplo). */
   carteraNormativa: Record<string, string | number>;
+  /** Subpestañas del Taller (Periodos, Matriz tasa fija, Amortizaciones), coherentes con los créditos del escenario. */
+  taller: TallerSeed;
 }
+
+/** Periodo del catálogo K_PERIODS (src/app/data/mockData.ts). */
+export interface PeriodoSeed { periodoId: number; descripcion: string; dias: number }
+
+/** Renglón de la Matriz tasa fija: plazo en periodos, tasas en % anual (texto, como las guarda la UI). */
+export interface RangoTasaFijaSeed {
+  periodo: string;
+  plazo: [min: number, max: number, def: number];
+  monto: [min: number, max: number, def: number];
+  tasa: [min: number, max: number, def: number];
+}
+
+export interface TallerSeed {
+  periodos: PeriodoSeed[];
+  matrizTasaFija: RangoTasaFijaSeed[];
+  /** id del método de AMORTIZACIONES_CATALOGO marcado como predeterminado. */
+  amortizacion: number;
+}
+
+/** Catálogo de la pestaña Amortizaciones (mismo que AMORTIZACIONES_DATA de ProductoForm). */
+export const AMORTIZACIONES_CATALOGO = [
+  { id: 1, metodo: 'Francés (Cuota Fija)', descripcion: 'Cuota constante con amortización creciente e intereses decrecientes', pagoAnticipado: true, tipoCalculo: 'Saldo Insoluto' },
+  { id: 2, metodo: 'Alemán (Amortización Fija)', descripcion: 'Amortización constante con cuota decreciente', pagoAnticipado: true, tipoCalculo: 'Saldo Insoluto' },
+  { id: 3, metodo: 'Americano (Bullet)', descripcion: 'Solo intereses durante el plazo, capital al vencimiento', pagoAnticipado: false, tipoCalculo: 'Monto Original' },
+  { id: 4, metodo: 'Flat (Interés Global)', descripcion: 'Intereses calculados sobre monto original durante todo el plazo', pagoAnticipado: false, tipoCalculo: 'Monto Original' },
+  { id: 5, metodo: 'Libre (Pagos Variables)', descripcion: 'Pagos variables acordados según flujo del acreditado', pagoAnticipado: true, tipoCalculo: 'Saldo Insoluto' },
+] as const;
+export const AMORT_FRANCES = 1, AMORT_ALEMAN = 2, AMORT_BULLET = 3;
+
+const MENSUAL: PeriodoSeed = { periodoId: 5, descripcion: 'Mensual', dias: 30 };
+const TRIMESTRAL: PeriodoSeed = { periodoId: 7, descripcion: 'Trimestral', dias: 90 };
 
 const B6_PERIODICO = {
   esquema_amortizacion: 'PERIODICO_CAP_INT', dias_gracia_exigible: 0, umbral_dias_etapa2: 30,
@@ -43,6 +76,14 @@ export const PRODUCTOS_SEED: ProductoSeed[] = [
       tipo_cartera: 'COMERCIAL_GOBIERNO', tipo_base_iva: 'INTERES_NOMINAL', convencion_dias: 'ACT/360', periodos_gracia_capital: 0,
       ...B6_PERIODICO, ...RESERVAS_EJEMPLO,
     },
+    taller: {
+      periodos: [MENSUAL, TRIMESTRAL],
+      matrizTasaFija: [
+        { periodo: 'Mensual', plazo: [12, 240, 60], monto: [1_000_000, 1_000_000_000, 10_000_000], tasa: [9, 15, 11.5] },
+        { periodo: 'Trimestral', plazo: [4, 80, 20], monto: [1_000_000, 1_000_000_000, 10_000_000], tasa: [9, 15, 11.5] },
+      ],
+      amortizacion: AMORT_ALEMAN,
+    },
   },
   {
     clave: 'GOB_CP_BULLET', id: 'b6000000-0000-4000-8000-000000000002',
@@ -54,6 +95,11 @@ export const PRODUCTOS_SEED: ProductoSeed[] = [
       umbral_cuotas_etapa3: 1, umbral_dias_etapa3_principal: 30, umbral_dias_etapa3_intereses: 30,
       ...RESERVAS_EJEMPLO,
     },
+    taller: {
+      periodos: [MENSUAL],
+      matrizTasaFija: [{ periodo: 'Mensual', plazo: [1, 12, 6], monto: [500_000, 100_000_000, 3_000_000], tasa: [9, 15, 11.5] }],
+      amortizacion: AMORT_BULLET,
+    },
   },
   {
     clave: 'CRED_COM_PER', id: 'b6000000-0000-4000-8000-000000000003',
@@ -62,6 +108,11 @@ export const PRODUCTOS_SEED: ProductoSeed[] = [
     carteraNormativa: {
       tipo_cartera: 'COMERCIAL', tipo_base_iva: 'INTERES_NOMINAL', convencion_dias: '30/360', periodos_gracia_capital: 0,
       ...B6_PERIODICO, ...RESERVAS_EJEMPLO,
+    },
+    taller: {
+      periodos: [MENSUAL],
+      matrizTasaFija: [{ periodo: 'Mensual', plazo: [3, 36, 12], monto: [50_000, 5_000_000, 100_000], tasa: [10, 18, 12] }],
+      amortizacion: AMORT_FRANCES,
     },
   },
   {
@@ -74,6 +125,11 @@ export const PRODUCTOS_SEED: ProductoSeed[] = [
       ...B6_PERIODICO, esquema_amortizacion: 'BULLET_PAGO_UNICO', umbral_cuotas_etapa3: 1,
       umbral_dias_etapa3_principal: 30, umbral_dias_etapa3_intereses: 30,
       ...RESERVAS_EJEMPLO,
+    },
+    taller: {
+      periodos: [MENSUAL],
+      matrizTasaFija: [{ periodo: 'Mensual', plazo: [1, 12, 1], monto: [100_000, 50_000_000, 500_000], tasa: [10, 18, 12] }],
+      amortizacion: AMORT_BULLET,
     },
   },
 ];
@@ -256,6 +312,53 @@ export const ESCENARIOS: EscenarioSeed[] = [
 ];
 
 export const escenario = (id: string) => ESCENARIOS.find(e => e.id === id);
+
+const tasaTexto = (x: number) => x.toFixed(2);
+
+/** Prelación de cargos de los productos de prueba (pestaña Prelación del Taller). */
+const PRELACION_SEED = [
+  { id: 1, productId: 1, ordenAplicacion: '1', productosCargos: 'Interés' },
+  { id: 2, productId: 1, ordenAplicacion: '2', productosCargos: 'IVA Interés' },
+  { id: 3, productId: 1, ordenAplicacion: '3', productosCargos: 'Capital' },
+];
+
+/**
+ * Nodos de J_PRODUCTOS.data de las subpestañas Default, Periodos, Matriz tasa fija y
+ * Amortizaciones, en el formato que guarda ProductoForm (Motor Contable y Cartera
+ * normativa los escribe la precarga aparte).
+ */
+export function datosTallerProducto(p: ProductoSeed) {
+  const baseCalculo = String(p.carteraNormativa.convencion_dias) === 'ACT/365' ? '365' : '360';
+  return {
+    nombre: p.nombre, nombreProducto: p.nombre, claveProducto: p.clave, descripcion: p.descripcion,
+    lineaProducto: 'Crédito', sublinea: p.sublinea, sucursal: 'Ciudad de México', estatus: 'Activo',
+    // Prelación de cargos del pago (pestaña Prelación): interés, IVA del interés y capital.
+    // El Taller la lee de `prelacion` y la guarda en `prelacionCargos`: se llenan las dos.
+    prelacion: PRELACION_SEED,
+    prelacionCargos: PRELACION_SEED,
+    default: {
+      clave: p.clave, nombre: p.nombre, descripcion: p.descripcion, lineaProducto: 'Crédito', sublinea: p.sublinea,
+      sucursal: 'Ciudad de México', estatus: 'Activo', moneda: 'MXN', cat: null, baseCalculo, tipoTasa: 'Fija',
+      aplicaInteresMoratorio: false, descuentoNomina: false, usuarioRegistro: 'seedDemoGobierno', puestoTrabajo: '',
+    },
+    periodos: p.taller.periodos.map((x, i) => ({ id: i + 1, ...x })),
+    matrizTasaFija: p.taller.matrizTasaFija.map((m, i) => ({
+      id: i + 1, productId: 1, periodo: m.periodo,
+      plazoMinimo: m.plazo[0], plazoMaximo: m.plazo[1], plazoDefault: m.plazo[2],
+      montoMinimo: m.monto[0], montoMaximo: m.monto[1], montoDefault: m.monto[2],
+      tasaMinima: tasaTexto(m.tasa[0]), tasaMaxima: tasaTexto(m.tasa[1]), tasaDefault: tasaTexto(m.tasa[2]),
+    })),
+    amortizaciones: AMORTIZACIONES_CATALOGO.map(a => ({ ...a, predeterminado: a.id === p.taller.amortizacion })),
+  };
+}
+
+/** Plazo del crédito en meses: número de cuotas, o meses hasta el vencimiento si es pago único. */
+export function plazoMeses(c: CreditoSeed): number {
+  if (c.calendario.length > 1) return c.calendario.length;
+  const [y0, m0, d0] = c.fechaDesembolso.split('-').map(Number);
+  const [y1, m1, d1] = c.calendario[0].fechaPago.split('-').map(Number);
+  return Math.max(1, (y1 - y0) * 12 + (m1 - m0) + (d1 > d0 ? 1 : 0));
+}
 export const productoSeed = (clave: string) => PRODUCTOS_SEED.find(p => p.clave === clave)!;
 
 /**

@@ -96,7 +96,8 @@ export function Movimientos({ mode, clienteId, saldoCuentaEje, onSaldoChange }: 
         estatus:     m.estatus || '',
       }));
       setMovimientos(movs);
-      if (json.saldo_actual != null) setSaldoActual(parseFloat(json.saldo_actual) || 0);
+      // saldo_actual llega como money de Postgres ("$21,714,714.67"): parseFloat lo leía como 0.
+      if (json.saldo_actual != null) setSaldoActual(parseMoney(String(json.saldo_actual)));
     } catch { /* silencioso */ } finally {
       setLoading(false);
     }

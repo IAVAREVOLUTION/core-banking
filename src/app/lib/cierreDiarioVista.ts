@@ -81,7 +81,31 @@ export interface CuotaExigibleVista {
   credito_id: string; no_cuenta: string | null; numero: number; monto: number;
   capital: number; interes: number; dias_atraso: number;
 }
-export interface ExigiblesVista { cuotas: number; contratos: number; monto: number; detalle: CuotaExigibleVista[] }
+export interface ExigiblesVista {
+  cuotas: number; contratos: number; monto: number; detalle: CuotaExigibleVista[];
+  /** Cierres anteriores al desglose no lo traen. */
+  desglose?: { capital: number; interes: number; iva: number };
+  reclasificado?: { capital: number; interes: number; total: number };
+}
+
+/**
+ * Desglose de lo exigible: el guardado en el cierre o, en cierres anteriores, el que se deduce del
+ * detalle (el IVA es el resto del monto). Sin dato confiable (detalle truncado, o una cuota de Etapa 3
+ * que no se reclasifica) → null.
+ */
+export function desgloseExigible(e: ExigiblesVista | null | undefined):
+  { desglose: { capital: number; interes: number; iva: number }; reclasificado: { capital: number; interes: number; total: number } } | null {
+  if (!e || e.cuotas === 0) return null;
+  if (e.desglose && e.reclasificado) return { desglose: e.desglose, reclasificado: e.reclasificado };
+  if (e.detalle.length !== e.cuotas || e.detalle.some(d => d.capital + d.interes <= 0)) return null;
+  const r2 = (v: number) => Math.round((v + Number.EPSILON) * 100) / 100;
+  const capital = r2(e.detalle.reduce((s, d) => s + d.capital, 0));
+  const interes = r2(e.detalle.reduce((s, d) => s + d.interes, 0));
+  return {
+    desglose: { capital, interes, iva: r2(e.monto - capital - interes) },
+    reclasificado: { capital, interes, total: r2(capital + interes) },
+  };
+}
 
 /** BULLET: producto de pago único; REESTRUCTURADO: sólo sale de Etapa 2/3 con pago sostenido. */
 export type EtiquetaVista = 'BULLET' | 'REESTRUCTURADO';

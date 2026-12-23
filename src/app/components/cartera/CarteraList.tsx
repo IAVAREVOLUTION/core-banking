@@ -10,6 +10,7 @@ import { SolicitudesExtGestion } from './SolicitudesExtGestion';
 import { projectId, publicAnonKey } from '/utils/supabase/info';
 import { esArrendamientoPuroRow } from './CarteraArrendamientoList';
 import { esLineaCredito2oPisoRow } from '../banca-2o-piso/banca2oPisoStore';
+import { toast } from '@/app/lib/notificaciones';
 
 const API_BASE = `https://${projectId}.supabase.co/functions/v1/make-server-7e2d13d9`;
 const HDR = { Authorization: `Bearer ${publicAnonKey}` };
@@ -112,9 +113,13 @@ export interface CarteraListProps {
   sublineaFija?: string;
   /** Nombre del módulo en títulos ("Cartera de Crédito 2º Piso" por defecto). */
   etiqueta?: string;
+  /** Abre el detalle de este crédito (J_CUENTAS_CORP_CLIENTES.id) en cuanto cargan los créditos. */
+  abrirCreditoId?: string | null;
+  /** Se llama al abrirlo (o si no existe), para no reabrirlo. */
+  onCreditoAbierto?: () => void;
 }
 
-export function CarteraList({ sublineaFija, etiqueta = 'Cartera Banca de Desarrollo' }: CarteraListProps = {}) {
+export function CarteraList({ sublineaFija, etiqueta = 'Cartera Banca de Desarrollo', abrirCreditoId, onCreditoAbierto }: CarteraListProps = {}) {
   const [view, setView] = useState<ViewState>({ type: 'inicio' });
   const { rows: rowsTodos, loading, error, refetch } = useCreditos();
   const rows = useMemo(
@@ -127,6 +132,16 @@ export function CarteraList({ sublineaFija, etiqueta = 'Cartera Banca de Desarro
   const goSolExt = () => setView({ type: 'sol-ext' });
   const goDetalle = (credito: CarteraCredito, mode: 'ver' | 'editar') =>
     setView({ type: 'detalle', mode, credito });
+
+  // Deep-link (p. ej. Cierre Diario → Operaciones de crédito → Cuenta).
+  useEffect(() => {
+    // `loading` empieza en false: esperar a que lleguen los créditos (o a un error).
+    if (!abrirCreditoId || loading || (rowsTodos.length === 0 && !error)) return;
+    const c = rows.find(r => r.id === abrirCreditoId);
+    if (c) goDetalle(c, 'ver');
+    else toast.error('El crédito no está en esta cartera', { description: 'No se encontró en Cartera Banca de Desarrollo.' });
+    onCreditoAbierto?.();
+  }, [abrirCreditoId, loading, rows, rowsTodos.length, error]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const tabLabel = view.type === 'detalle'
     ? view.mode === 'editar' ? 'Editar Crédito' : 'Ver Crédito'

@@ -6,6 +6,11 @@ const ESTATUS_COLOR: Record<string, string> = {
   Pagada:    'bg-green-50 text-green-700 border-green-200',
   Vencida:   'bg-red-50 text-red-700 border-red-200',
   Cancelada: 'bg-gray-100 text-gray-500 border-gray-200',
+  // J_FACTURAS guarda el estatus en masculino (aviso): Pagado, Vencido, Cancelado, Parcial.
+  Pagado:    'bg-green-50 text-green-700 border-green-200',
+  Vencido:   'bg-red-50 text-red-700 border-red-200',
+  Parcial:   'bg-blue-50 text-blue-700 border-blue-200',
+  Cancelado: 'bg-gray-100 text-gray-500 border-gray-200',
 };
 
 interface Props { solicitudId: string; }

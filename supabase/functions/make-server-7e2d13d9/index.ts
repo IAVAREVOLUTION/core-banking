@@ -3994,7 +3994,7 @@ const carteraAmortizacionesHandler = async (c: any) => {
     `;
     const fechaStatusMap: Record<string, string> = {};
     for (const f of facturasPorFecha) {
-      if (f.fecha) fechaStatusMap[f.fecha] = f.estatus === 'Pagado' ? 'Pagada' : 'Facturada';
+      if (f.fecha) fechaStatusMap[f.fecha] = f.estatus === 'Pagado' ? 'Pagada' : f.estatus === 'Vencido' ? 'Vencida' : 'Facturada';
     }
 
     const normDate = (d: string) => {
@@ -4761,6 +4761,9 @@ const carteraAplicarPagoHandler = async (c: any) => {
     // Movimientos (después del commit; no bloquean, igual que /pagar).
     const noSol = String(body.no_sol || '');
     try {
+      // Mismo nombre de crédito que el cargo de "Pagar exigible" (devengo-normativo): no_cuenta, si no no_sol.
+      const [credClave] = await sql`SELECT no_cuenta, no_sol FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${solicitudId}::uuid`;
+      const claveCredito = String(credClave?.no_cuenta || credClave?.no_sol || noSol);
       const [eje] = await sql`SELECT saldo_actual FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${cuentaEjeId}::uuid`;
       let saldoEje = parseFloat(String(eje?.saldo_actual ?? '0').replace(/[^0-9.-]/g, '')) || 0;
       if (montoPago > 0) {
@@ -4773,7 +4776,7 @@ const carteraAplicarPagoHandler = async (c: any) => {
       if (totalAplicado > 0) {
         saldoEje = r2(saldoEje - totalAplicado);
         await escribirMovimientoEnCuenta(cuentaEjeId, {
-          tipo: 'Cargo', concepto: `Aplicación de pago a crédito ${noSol}`.trim(), referencia, monto: totalAplicado,
+          tipo: 'Cargo', concepto: `Pago de Crédito ${claveCredito}`.trim(), referencia, monto: totalAplicado,
           fechaOperacion: fechaPago, estatus: 'Aplicado', origenCreacion: 'Aplicación de Pagos',
         }, saldoEje);
         const [cred] = await sql`SELECT saldo_actual FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${solicitudId}::uuid`;
@@ -5274,7 +5277,10 @@ const contableEventosGetHandler = async (c: any) => {
           FROM "EFINANCIANET_DB"."J_GL_JOURNAL_ENCABEZADO" j
           WHERE j.account_id = ${sid}::uuid
              OR j.data->>'solicitud_id' = ${sid}
-          ORDER BY j.created_at DESC
+             -- Pólizas del devengo normativo agrupadas por producto: el crédito participa vía el auxiliar.
+             OR j.id IN (SELECT a.journal_id FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" a
+                         WHERE a.credito_id = ${sid}::uuid AND a.journal_id IS NOT NULL)
+          ORDER BY j.journal_date DESC, j.created_at DESC
         `
       : await sql`
           SELECT j.id, j.event_code as codigo, j.status as estatus,
@@ -5290,7 +5296,11 @@ const contableEventosGetHandler = async (c: any) => {
         codigo:      d.codigo    || r.codigo,
         evento:      d.evento    || r.codigo,
         prompt_ia:   d.prompt_ia || '',
-        estatus:     r.estatus === 'creada' ? 'Creado' : r.estatus === 'procesada' ? 'Procesado' : (r.estatus || 'Creado'),
+        // Las pólizas del devengo normativo (cierre diario / en línea) nacen con su detalle:
+        // ya están generadas y no admiten "Generar Póliza" de nuevo.
+        estatus:     d.origen === 'devengo-normativo' ? 'procesada'
+                   : r.estatus === 'creada' ? 'Creado' : r.estatus === 'procesada' ? 'Procesado' : (r.estatus || 'Creado'),
+        origen:      d.origen || null,
         poliza:      d.poliza    || null,
         // Póliza de pago: aviso y pagos (J_PAGOS) que contabilizó.
         factura_id:  d.factura_id ?? null,

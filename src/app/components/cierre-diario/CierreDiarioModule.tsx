@@ -11,11 +11,12 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { ESCENARIOS } from '../../../../supabase/functions/_shared/demoGobierno';
 import { toast } from '@/app/lib/notificaciones';
 import { llamar, Spinner } from './devengoApi';
+import { borrarHistorial, generarEstadoCuenta, type CreditoEC } from '@/app/lib/estadoCuentaCredito';
 import { OriginacionDevengo, OperacionesCredito } from './CarteraDevengo';
 import {
   CUENTA_IVA_POR_TRASLADAR, CUENTAS_IVA, fechaLarga, moneda, ordenarPartidas, partesDescripcion,
   numeroEtapa, progresoPagoSostenido, semaforo, sumasIguales, textoCriterioE3,
-  type ConciliacionVista, type EtiquetaVista, type ExigiblesVista, type ObservacionVista, type PolizaVista,
+  desgloseExigible, type ConciliacionVista, type EtiquetaVista, type ExigiblesVista, type ObservacionVista, type PolizaVista,
   type ReinicioVista, type RehabilitacionVista, type TraspasoE2Vista,
 } from '@/app/lib/cierreDiarioVista';
 
@@ -41,6 +42,14 @@ interface Cierre {
   traspasos_e2?: number;
   alertas_e2?: TraspasoE2Vista[] | null;
   exigibles: ExigiblesVista | null;
+}
+
+/** Sincronización de Cartera Banca de Desarrollo que devuelve cada cierre. */
+interface CarteraCierre {
+  sincronizados: number;
+  errores: { credito_id: string; error: string }[];
+  estados_cuenta: CreditoEC[];
+  corte_estado_cuenta: string | null;
 }
 
 interface Estado {
@@ -140,7 +149,7 @@ function SimuladorEOD() {
   const [lote, setLote] = useState<{ actual: string; hechos: number; total: number } | null>(null);
   const detenerLote = useRef(false);
   // Precarga de escenarios de prueba / demo (borra los datos del módulo de devengo).
-  const [precarga, setPrecarga] = useState<{ escenario: string; enviando: boolean } | null>(null);
+  const [precarga, setPrecarga] = useState<{ escenario: string; enviando: boolean; avance?: string } | null>(null);
 
   const cargar = useCallback(async () => {
     setCargando(true);
@@ -179,15 +188,36 @@ function SimuladorEOD() {
     }
   };
 
+  /**
+   * Lo que el cierre dejó en Cartera Banca de Desarrollo. Fin de mes: estado de cuenta de cada
+   * crédito (el PDF se arma en el navegador). Devuelve el texto para el aviso.
+   */
+  const carteraTrasCierre = async (c: CarteraCierre | undefined): Promise<string> => {
+    if (!c) return '';
+    let ecs = 0;
+    const fallas = [...c.errores.map(e => e.error)];
+    if (c.corte_estado_cuenta) {
+      for (const cr of c.estados_cuenta) {
+        try {
+          const res = await generarEstadoCuenta(cr, c.corte_estado_cuenta);
+          if (res.error) fallas.push(`${cr.noCuenta || cr.noSol}: ${res.error}`); else ecs += 1;
+        } catch (e: any) { fallas.push(`${cr.noCuenta || cr.noSol}: ${e.message}`); }
+      }
+    }
+    return ` · Cartera al día: ${c.sincronizados} créditos${ecs ? ` · ${ecs} estados de cuenta al ${c.corte_estado_cuenta}` : ''}`
+      + (fallas.length ? ` · ${fallas.length} con error: ${fallas[0]}` : '');
+  };
+
   const ejecutar = async () => {
     if (!fecha) return;
     setEjecutando(true);
     setFalla(null);
     try {
-      const r = await llamar<{ fecha_operativa: string; fecha_siguiente: string; resumen: { creditosProcesados: number } }>(
+      const r = await llamar<{ fecha_operativa: string; fecha_siguiente: string; resumen: { creditosProcesados: number }; cartera_banca_desarrollo?: CarteraCierre }>(
         '/eod/ejecutar', { fecha, permitir_udi_mock: permitirMock });
-      toast.success(`Cierre del ${r.fecha_operativa} ejecutado`, {
-        description: `${r.resumen.creditosProcesados} créditos · nueva fecha operativa ${r.fecha_siguiente}`,
+      const cartera = await carteraTrasCierre(r.cartera_banca_desarrollo);
+      toast[r.cartera_banca_desarrollo?.errores.length ? 'warning' : 'success'](`Cierre del ${r.fecha_operativa} ejecutado`, {
+        description: `${r.resumen.creditosProcesados} créditos · nueva fecha operativa ${r.fecha_siguiente}${cartera}`,
       });
       await cargar();
     } catch (e: any) {
@@ -208,7 +238,9 @@ function SimuladorEOD() {
     try {
       while (actual <= hasta && !detenerLote.current) {
         setLote({ actual, hechos, total });
-        const r = await llamar<{ fecha_siguiente: string }>('/eod/ejecutar', { fecha: actual, permitir_udi_mock: permitirMock });
+        const r = await llamar<{ fecha_siguiente: string; cartera_banca_desarrollo?: CarteraCierre }>('/eod/ejecutar', { fecha: actual, permitir_udi_mock: permitirMock });
+        const cartera = await carteraTrasCierre(r.cartera_banca_desarrollo);
+        if (r.cartera_banca_desarrollo?.errores.length) toast.warning(`Cierre del ${actual}: Cartera con errores`, { description: cartera });
         hechos += 1;
         actual = r.fecha_siguiente;
       }
@@ -227,15 +259,39 @@ function SimuladorEOD() {
     if (!precarga) return;
     setPrecarga({ ...precarga, enviando: true });
     try {
-      type Respuesta = { ok: boolean; completo: boolean; titulo: string; fecha_operativa: string; creditos: { clave: string; etapa: number; dias_mora_maximo: number; coincide: boolean }[] };
+      type Respuesta = {
+        ok: boolean; completo: boolean; titulo: string; fecha_operativa: string;
+        creditos: { clave: string; etapa: number; dias_mora_maximo: number; coincide: boolean }[];
+        cartera?: { creditos: { clave: string; cortes_estado_cuenta: string[]; credito: CreditoEC }[] };
+      };
+      const avance = (texto: string) => setPrecarga(p => (p ? { ...p, avance: texto } : p));
       // La precarga avanza por tandas (límite de tiempo de la Edge Function): se repite sin reiniciar hasta completar.
+      avance('Devengo, cierres y pólizas — tanda 1');
       let r = await llamar<Respuesta>('/seed/demo-gobierno', { escenario: precarga.escenario, reiniciar: true });
       for (let tanda = 0; !r.completo && tanda < 20; tanda++) {
+        avance(`Devengo, cierres y pólizas — tanda ${tanda + 2}`);
         r = await llamar<Respuesta>('/seed/demo-gobierno', { escenario: precarga.escenario });
       }
       if (!r.completo) throw new Error('La precarga no terminó en 20 tandas; vuelva a intentarlo.');
-      toast[r.ok ? 'success' : 'warning'](`Escenario precargado: ${r.titulo}`, {
-        description: `Fecha operativa ${r.fecha_operativa} · ${r.creditos.map(c => `${c.clave} E${c.etapa}/${c.dias_mora_maximo}d`).join(' · ')}`,
+
+      // Estados de cuenta mensuales de Cartera (el PDF se arma en el navegador): se rehace el historial.
+      const ecs = (r.cartera?.creditos ?? []).flatMap(c => c.cortes_estado_cuenta.slice(-12).map(corte => ({ c, corte })));
+      let generados = 0;
+      const fallas: string[] = [];
+      for (const c of r.cartera?.creditos ?? []) {
+        try { await borrarHistorial(c.credito.id); } catch (e: any) { fallas.push(`${c.clave}: ${e.message}`); }
+      }
+      for (const [i, { c, corte }] of ecs.entries()) {
+        avance(`Estados de cuenta ${i + 1}/${ecs.length} — ${c.clave} al ${corte}`);
+        try {
+          const res = await generarEstadoCuenta(c.credito, corte);
+          if (res.error) fallas.push(`${c.clave} ${corte}: ${res.error}`); else generados += 1;
+        } catch (e: any) { fallas.push(`${c.clave} ${corte}: ${e.message}`); }
+      }
+
+      toast[r.ok && !fallas.length ? 'success' : 'warning'](`Escenario precargado: ${r.titulo}`, {
+        description: `Fecha operativa ${r.fecha_operativa} · ${r.creditos.map(c => `${c.clave} E${c.etapa}/${c.dias_mora_maximo}d`).join(' · ')}`
+          + ` · ${generados} estados de cuenta${fallas.length ? ` · ${fallas.length} con error: ${fallas[0]}` : ''}`,
       });
       setPrecarga(null);
       await cargar();
@@ -451,9 +507,13 @@ function SimuladorEOD() {
                 </label>
               ))}
               <p className="text-xs text-red-700">
-                Borra todos los datos del módulo de devengo (créditos, cierres, auxiliar y sus pólizas). No toca clientes,
-                cuentas, pagos ni UDIs de Cartera. Uso exclusivo de ambientes de prueba y demo. Tarda 1 a 3 minutos.
+                Borra todos los datos del módulo de devengo (créditos, cierres, auxiliar y sus pólizas) y rehace, sólo para el
+                cliente y los créditos de prueba, su cuenta EJE, avisos, pagos, movimientos y estados de cuenta en Cartera.
+                No toca otros clientes ni créditos. Uso exclusivo de ambientes de prueba y demo. Tarda 2 a 5 minutos.
               </p>
+              {precarga.avance && (
+                <p className="text-xs text-gray-600 flex items-center gap-1.5"><Spinner className="h-3 w-3" /> {precarga.avance}</p>
+              )}
             </div>
             <div className="px-5 py-3 border-t border-gray-100 flex justify-end gap-2">
               <button onClick={() => setPrecarga(null)} disabled={precarga.enviando}
@@ -582,6 +642,7 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
   rehabilitaciones: RehabilitacionVista[]; reinicios: ReinicioVista[];
 }) {
   const exig = cierre?.exigibles ?? null;
+  const desglose = desgloseExigible(exig);
   const alertas = cierre?.alertas_e3 ?? [];
   const alertasE2 = cierre?.alertas_e2 ?? [];
   return (
@@ -625,6 +686,21 @@ function PanelOperativo({ cierre, observacion, rehabilitaciones, reinicios }: {
                       <div className="text-[11px] text-amber-800">monto exigible</div>
                     </div>
                   </div>
+                  {desglose && (
+                    <div className="border-t border-amber-200 px-3 py-2 text-xs text-amber-900">
+                      <div className="grid grid-cols-3 gap-2 text-center font-mono">
+                        <div><div className="text-[11px] font-sans text-amber-800">Capital</div>{moneda(desglose.desglose.capital)}</div>
+                        <div><div className="text-[11px] font-sans text-amber-800">Interés</div>{moneda(desglose.desglose.interes)}</div>
+                        <div><div className="text-[11px] font-sans text-amber-800">IVA del interés</div>{moneda(desglose.desglose.iva)}</div>
+                      </div>
+                      {desglose.reclasificado.total > 0 && (
+                        <p className="mt-1.5 text-[11px] text-amber-800">
+                          La póliza <span className="font-mono">EVT_CR_EXIGIBLE</span> reclasifica capital + interés
+                          (<span className="font-mono">{moneda(desglose.reclasificado.total)}</span>) a 1301-04. El IVA ya está por cobrar en 1301-03 desde el devengo diario.
+                        </p>
+                      )}
+                    </div>
+                  )}
                   <ul className="border-t border-amber-200 divide-y divide-amber-100">
                     {exig.detalle.slice(0, MAX_FILAS).map(d => (
                       <li key={`${d.credito_id}-${d.numero}`} className="flex items-center justify-between px-3 py-1.5 text-xs">

@@ -1,4 +1,4 @@
-import { useState, useMemo, Suspense } from 'react';
+import { useState, useMemo, useEffect, Suspense } from 'react';
 import { Product, FormMode } from './types/product';
 import { creditProducts, mockProducts, organizations, currentUser } from './data/mockData';
 import { Toaster } from './lib/notificaciones';
@@ -28,6 +28,7 @@ import { setUsuarioSesion } from './lib/sesion';
 import { SOLICITUDES_LISTA } from './components/solicitudes/solicitudCreditoStore';
 import { perezoso, CargandoModulo, LimiteCargaModulo } from './lib/cargaModulos';
 import { formatearFecha } from '@/app/lib/fechas';
+import { EVENTO_VER_CREDITO_CARTERA, type VerCreditoCarteraDetalle } from '@/app/lib/navegacionCartera';
 
 // ── Módulos bajo demanda: cada uno se descarga al entrar a él (ver lib/cargaModulos) ──
 const PLDHome = perezoso(() => import('./components/pld/PLDHome'), 'PLDHome');
@@ -122,8 +123,8 @@ type ProductoTab = 'captacion' | 'credito' | 'producto-credito' | 'seguros';
 type PLDView = 'home' | 'kyc' | 'perfil-transaccional' | 'calificacion-riesgo' | 'alertas-pld' | 'alertas-internas' | 'parametros' | 'catalogos' | 'reportes-cnbv';
 type LineaCreditoView = 'list' | 'form';
 
-function CarteraModule() {
-  return <CarteraList />;
+function CarteraModule(props: { abrirCreditoId?: string | null; onCreditoAbierto?: () => void }) {
+  return <CarteraList {...props} />;
 }
 
 function App() {
@@ -165,6 +166,19 @@ function App() {
   const [inversionFormMode, setInversionFormMode] = useState<FormMode>('view');
   const [selectedInversion, setSelectedInversion] = useState<Inversion | undefined>();
   const [pldView, setPLDView] = useState<PLDView>('home');
+
+  // ── Deep-link a Cartera Banca de Desarrollo → detalle de un crédito (p. ej. desde Operaciones de crédito) ──
+  const [creditoCarteraDeepLink, setCreditoCarteraDeepLink] = useState<string | null>(null);
+  useEffect(() => {
+    const abrir = (e: Event) => {
+      const id = (e as CustomEvent<VerCreditoCarteraDetalle>).detail?.creditoId;
+      if (!id) return;
+      setCreditoCarteraDeepLink(id);
+      setCurrentModule('cartera-credito');
+    };
+    window.addEventListener(EVENTO_VER_CREDITO_CARTERA, abrir);
+    return () => window.removeEventListener(EVENTO_VER_CREDITO_CARTERA, abrir);
+  }, []);
 
   // ── Deep-link para navegar al módulo Cotizaciones con un ID específico ──
   const [cotizacionDeepLink, setCotizacionDeepLink] = useState<{ id: string; linea: string } | null>(null);
@@ -1508,7 +1522,7 @@ function App() {
         ) : moduloActivo === 'banca-2o-piso' ? (
           <Banca2oPisoModule />
         ) : moduloActivo === 'cartera-credito' ? (
-          <CarteraModule />
+          <CarteraModule abrirCreditoId={creditoCarteraDeepLink} onCreditoAbierto={() => setCreditoCarteraDeepLink(null)} />
         ) : moduloActivo === 'cartera-credito-individual' ? (
           // Clon de Cartera de Crédito 2º Piso fijo a la sublínea Crédito Individual.
           <CarteraList sublineaFija="Crédito Individual" etiqueta="Cartera Crédito Individual" />

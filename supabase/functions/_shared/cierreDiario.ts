@@ -86,7 +86,16 @@ export interface ResultadoCredito {
 
 export type EtiquetaCredito = 'BULLET' | 'REESTRUCTURADO';
 
-export interface CuotaExigible { numero: number; monto: number; capital: number; interes: number; dias_atraso: number }
+/**
+ * Cuota que pasó hoy a exigible. `monto` y `pendiente`: lo que debe el cliente (capital + interés + IVA);
+ * `capital`/`interes`: lo que EVT_CR_EXIGIBLE reclasifica (el IVA ya está en su cuenta por cobrar desde el devengo).
+ */
+export interface CuotaExigible {
+  numero: number; monto: number; capital: number; interes: number; dias_atraso: number;
+  pendiente?: DesgloseExigible;
+}
+
+export interface DesgloseExigible { capital: number; interes: number; iva: number }
 
 export interface ResumenCierre {
   creditosProcesados: number;
@@ -109,6 +118,10 @@ export interface ResumenExigibles {
   cuotas: number;
   contratos: number;
   monto: number;
+  /** `monto` por concepto (lo que paga el cliente). */
+  desglose: DesgloseExigible;
+  /** Lo que reclasifica la póliza EVT_CR_EXIGIBLE (capital + interés; sin IVA). */
+  reclasificado: { capital: number; interes: number; total: number };
   detalle: ({ credito_id: string } & CuotaExigible)[];
 }
 
@@ -144,10 +157,18 @@ export function resumirCierre(res: ResultadoCredito[]): ResumenCierre {
 
 function resumirExigibles(res: ResultadoCredito[]): ResumenExigibles {
   const detalle = res.flatMap(r => (r.exigibles ?? []).map(e => ({ credito_id: r.credito_id, ...e })));
+  const suma = (f: (d: CuotaExigible) => number) => r2(detalle.reduce((s, d) => s + f(d), 0));
+  const capital = suma(d => d.capital), interes = suma(d => d.interes);
   return {
     cuotas: detalle.length,
     contratos: new Set(detalle.map(d => d.credito_id)).size,
-    monto: r2(detalle.reduce((s, d) => s + d.monto, 0)),
+    monto: suma(d => d.monto),
+    desglose: {
+      capital: suma(d => d.pendiente?.capital ?? d.capital),
+      interes: suma(d => d.pendiente?.interes ?? d.interes),
+      iva: suma(d => d.pendiente?.iva ?? r2(d.monto - d.capital - d.interes)),
+    },
+    reclasificado: { capital, interes, total: r2(capital + interes) },
     detalle: [...detalle].sort((a, b) => b.monto - a.monto).slice(0, MAX_DETALLE_EXIGIBLES),
   };
 }
