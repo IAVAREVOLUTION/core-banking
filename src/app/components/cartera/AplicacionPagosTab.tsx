@@ -19,6 +19,7 @@ import {
   cargarPrelacionProducto, cargarAvisosPagables, cuentaEjeConSaldo, aplicarPagoCredito,
   generarReferenciaPago, referenciasUsadas,
 } from '@/app/lib/aplicacionPagosCartera';
+import { avisarResultadoDevengo } from '@/app/lib/pagoCarteraDevengo';
 
 interface Props {
   solicitudId: string;
@@ -107,6 +108,7 @@ export function AplicacionPagosTab({ solicitudId, clienteId = '', productoId = '
     await recargar();
     setMonto('');
     setReferencia(generarReferenciaPago(noSol)); // el siguiente pago lleva folio nuevo
+    if (res.devengo) avisarResultadoDevengo(res.devengo);
     if (res.yaAplicado) { toast.info('Este pago ya se había aplicado; no se duplicó.'); return; }
 
     const m = res.motor;

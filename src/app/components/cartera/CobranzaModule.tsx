@@ -1,6 +1,7 @@
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { GeneracionContableTab } from './GeneracionContableTab';
 import { toast } from '@/app/lib/notificaciones';
+import { notificarPagoDevengo, avisarResultadoDevengo, conceptosPendientesAviso } from '@/app/lib/pagoCarteraDevengo';
 import { useOrdenTabla, coincideBusqueda } from '@/app/lib/ordenTabla';
 import { projectId, publicAnonKey } from '/utils/supabase/info';
 import { INSTITUCION_RAZON_SOCIAL } from '../solicitudes/solicitudCreditoStore';
@@ -42,9 +43,17 @@ interface Aviso {
 
 const CAT_FORMA_PAGO = ['Banca por internet', 'Transferencia', 'Cheque', 'Efectivo', 'SPEI', 'CIE'];
 
+// Avisos de crédito: Exigible / Parcial / Vencida / Pagada. Los demás: Pendiente / Pagado / Vencido.
+const esPagado  = (e: string) => e === 'Pagado' || e === 'Pagada';
+const esVencido = (e: string) => e === 'Vencido' || e === 'Vencida';
+const estatusFiltro = (e: string) => (e === 'Pagado' ? 'Pagada' : e === 'Vencido' ? 'Vencida' : e);
+const estatusPagadoDe = (subTipo?: string) =>
+  ['Amortizacion', 'Liquidacion'].includes(String(subTipo || '').trim()) ? 'Pagada' : 'Pagado';
+
 const statusClass = (estatus: string) => {
-  if (estatus === 'Pagado')    return 'text-green-700 bg-green-50 border-green-200';
-  if (estatus === 'Vencido')   return 'text-red-700 bg-red-50 border-red-200';
+  if (esPagado(estatus))       return 'text-green-700 bg-green-50 border-green-200';
+  if (esVencido(estatus))      return 'text-red-700 bg-red-50 border-red-200';
+  if (estatus === 'Parcial')   return 'text-blue-700 bg-blue-50 border-blue-200';
   if (estatus === 'Cancelado') return 'text-gray-600 bg-gray-50 border-gray-200';
   return 'text-amber-700 bg-amber-50 border-amber-200';
 };
@@ -171,10 +180,7 @@ function CobranzaDetailTable({ aviso, detalle, loading }: {
   const total = detalle.reduce((s, r) => s + (Number(r.subtotal) || 0), 0);
 
   const statusBadge = (est: string) => {
-    const cls =
-      est === 'Pagado'   ? 'text-green-700 bg-green-50 border-green-200' :
-      est === 'Vencido'  ? 'text-red-700 bg-red-50 border-red-200' :
-      'text-amber-700 bg-amber-50 border-amber-200';
+    const cls = statusClass(est);
     return <span className={`inline-flex px-2 py-0.5 rounded text-[10px] border ${cls}`}>{est}</span>;
   };
 
@@ -390,7 +396,7 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
             porcentaje_impuesto: 0,
             moneda: aviso.moneda || 'MXN',
             subtotal: Number(c.monto) || 0,
-            estatus: aviso.estatus === 'Pagado' ? 'Pagado' : 'Pendiente',
+            estatus: esPagado(aviso.estatus) ? 'Pagado' : 'Pendiente',
           })));
         } catch {
           setDetalle([]);
@@ -425,9 +431,20 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
     finally { setSaving(false); }
   };
 
+  /** Líneas pendientes del aviso leídas del servidor (no de lo que la pantalla alcanzó a cargar). */
+  const leerConceptosDevengo = async () => {
+    const [d, p] = await Promise.all([
+      fetch(`${API_BASE}/cartera/facturas/${aviso.id}/detalle`, { headers: HDR }).then(r => r.json()),
+      fetch(`${API_BASE}/cartera/pagos/${aviso.solicitud_id}`, { headers: HDR }).then(r => r.json()),
+    ]);
+    return conceptosPendientesAviso(aviso.id, Array.isArray(d?.detalle) ? d.detalle : [], Array.isArray(p?.data) ? p.data : []);
+  };
+
   const handleAplicarPago = async () => {
     setPaying(true);
     try {
+      // Antes de pagar: lo que se cobra de cada línea, para el devengo normativo.
+      const conceptosDevengo = aviso.solicitud_id ? await leerConceptosDevengo().catch(() => null) : null;
       const res = await fetch(`${API_BASE}/cartera/facturas/${aviso.id}/pagar`, {
         method: 'PATCH',
         headers: { ...HDR, 'Content-Type': 'application/json' },
@@ -446,14 +463,25 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
       } else {
         toast.success('Pago aplicado exitosamente');
       }
-      setAviso(prev => ({ ...prev, estatus: 'Pagado' }));
+      setAviso(prev => ({ ...prev, estatus: estatusPagadoDe(prev.sub_tipo) }));
       onPagado(aviso.id);
+      // Puente al devengo normativo (sólo créditos originados ahí; nunca lanza).
+      if (aviso.solicitud_id) {
+        if (conceptosDevengo) {
+          notificarPagoDevengo({
+            creditoId: String(aviso.solicitud_id), referencia: `COBRANZA-${aviso.id}`, origen: 'COBRANZA',
+            fechaPago: new Date().toISOString().slice(0, 10), conceptos: conceptosDevengo,
+          }).then(avisarResultadoDevengo);
+        } else {
+          avisarResultadoDevengo({ estatus: 'ERROR', motivo: 'No se pudieron leer las líneas del aviso.' });
+        }
+      }
     } catch (e: any) { toast.error(`Error: ${e.message}`); }
     finally { setPaying(false); }
   };
 
-  const puedeAplicarPago = !isRO && aviso.estatus === 'Pendiente';
-  const yaPagado = aviso.estatus === 'Pagado';
+  const puedeAplicarPago = !isRO && (aviso.estatus === 'Pendiente' || aviso.estatus === 'Exigible');
+  const yaPagado = esPagado(aviso.estatus);
 
   const TABS = [
     { id: 'default',   label: 'Default' },
@@ -600,7 +628,7 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
                   componentesPagados={detalle.map(r => {
                     const porLinea = pagadoPorLinea[String(r.id)];
                     const pagadoCompletoSinDesglose = Object.keys(pagadoPorLinea).length === 0
-                      && (pagosSinLinea > 0 || aviso.estatus === 'Pagado');
+                      && (pagosSinLinea > 0 || esPagado(aviso.estatus));
                     return {
                       id_componente: r.descripcion_subproducto || r.cve_subproducto,
                       monto: porLinea ?? (pagadoCompletoSinDesglose ? Number(r.monto) || 0 : 0),
@@ -616,7 +644,7 @@ function AvisoForm({ aviso: inicial, mode, onBack, onPagado }: {
                           return { ...p, componente: lin ? (lin.descripcion_subproducto || lin.cve_subproducto) : 'Pago' };
                         })
                       // Pago total antiguo sin desglose por línea: el aviso completo.
-                      : (pagosSinLinea > 0 || aviso.estatus === 'Pagado')
+                      : (pagosSinLinea > 0 || esPagado(aviso.estatus))
                         ? detalle.filter(r => Number(r.monto) > 0).map(r => ({
                             id: `aviso-${aviso.id}-${r.id}`, referencia: 'pago-total', fecha: '',
                             monto: Number(r.monto) || 0, detalleId: String(r.id),
@@ -666,7 +694,6 @@ function AvisosVencimientoPanel({ subTipoFijo, titulo }: { subTipoFijo?: string;
     try {
       const params = new URLSearchParams();
       if (subTipoFijo)   params.set('sub_tipo', subTipoFijo);
-      if (filterEstatus) params.set('estatus',  filterEstatus);
       const res  = await fetch(`${API_BASE}/cartera/cobranza?${params}`, { headers: HDR });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
@@ -676,12 +703,12 @@ function AvisosVencimientoPanel({ subTipoFijo, titulo }: { subTipoFijo?: string;
       })));
     } catch (e: any) { toast.error(e.message); }
     finally { setLoading(false); }
-  }, [subTipoFijo, filterEstatus]);
+  }, [subTipoFijo]);
 
   useEffect(() => { cargar(); }, []);
 
   const filtrados = useMemo(() => rows.filter(r =>
-    (!filterEstatus || r.estatus === filterEstatus) &&
+    (!filterEstatus || estatusFiltro(r.estatus) === filterEstatus) &&
     coincideBusqueda(searchTerm, [
       r.no_docto, fmtDate(r.fecha_compromiso), r.tipo || r.sub_tipo, r.gobierno, r.cliente, r.referencia, r.moneda, r.estatus,
     ])), [rows, filterEstatus, searchTerm]);
@@ -800,7 +827,7 @@ function AvisosVencimientoPanel({ subTipoFijo, titulo }: { subTipoFijo?: string;
         mode={view.mode}
         onBack={() => setView({ type: 'list' })}
         onPagado={id => {
-          setRows(prev => prev.map(r => r.id === id ? { ...r, estatus: 'Pagado' } : r));
+          setRows(prev => prev.map(r => r.id === id ? { ...r, estatus: estatusPagadoDe(r.sub_tipo) } : r));
           setView({ type: 'list' });
         }}
       />
@@ -874,8 +901,10 @@ function AvisosVencimientoPanel({ subTipoFijo, titulo }: { subTipoFijo?: string;
                 className="px-3 py-1 border border-gray-400 rounded text-sm bg-white appearance-none pr-7">
                 <option value="">Todos</option>
                 <option value="Pendiente">Pendiente</option>
-                <option value="Pagado">Pagado</option>
-                <option value="Vencido">Vencido</option>
+                <option value="Exigible">Exigible</option>
+                <option value="Parcial">Parcial</option>
+                <option value="Vencida">Vencida</option>
+                <option value="Pagada">Pagada</option>
                 <option value="Cancelado">Cancelado</option>
               </select>
               <svg className="absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none" width="10" height="10" viewBox="0 0 12 12" fill="#666">

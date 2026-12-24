@@ -3,6 +3,7 @@
  * Diseño institucional idéntico al módulo Solicitudes
  */
 import type { CarteraCredito } from './CarteraForm';
+import { EstadoDevengoCredito } from '../cierre-diario/CarteraDevengo';
 
 const fmtMoney = (n: number) => n.toLocaleString('es-MX', { style: 'currency', currency: 'MXN', minimumFractionDigits: 2 });
 
@@ -48,6 +49,9 @@ export function DefaultTab({ credito }: Props) {
 
   return (
     <div className="bg-white border border-gray-300 p-4 space-y-6">
+
+      {/* ── Situación en el devengo (Cierre Diario) y sus operaciones ── */}
+      <EstadoDevengoCredito creditoId={credito.id} />
 
       {/* ── Identificación ── */}
       <div>

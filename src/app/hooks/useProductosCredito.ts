@@ -92,6 +92,8 @@ function mapRowToProduct(row: ProductoCreditoRow, index: number): Product {
     autorizacionNiveles: Array.isArray(d.autorizacion) ? d.autorizacion : undefined,
     eventoContable: Array.isArray(d.eventoContable) ? d.eventoContable : undefined,
     motorContable: Array.isArray(d.motorContable) ? d.motorContable : undefined,
+    carteraNormativa: d.carteraNormativa && typeof d.carteraNormativa === 'object' && !Array.isArray(d.carteraNormativa)
+      ? d.carteraNormativa as Record<string, number | string> : undefined,
     // ── Plantillas institucionales ──
     plantillas: Array.isArray(d.plantillas) ? d.plantillas : undefined,
   };

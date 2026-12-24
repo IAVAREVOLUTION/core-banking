@@ -458,6 +458,15 @@ export async function listarHistorial(solicitudId: string): Promise<EstadoCuenta
     .sort((a, b) => b.generadoEl.localeCompare(a.generadoEl));
 }
 
+/** Borra el historial de estados de cuenta del crédito (precarga de escenarios). Devuelve cuántos borró. */
+export async function borrarHistorial(solicitudId: string): Promise<number> {
+  const items = await listarHistorial(solicitudId);
+  if (!items.length) return 0;
+  const { error } = await supabase.storage.from(BUCKET).remove(items.map(i => i.storagePath));
+  if (error) throw new EstadoCuentaError(error.message);
+  return items.length;
+}
+
 export async function urlHistorial(item: EstadoCuentaHistorial): Promise<string> {
   if (item.url) return item.url;
   const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(item.storagePath, 3600);

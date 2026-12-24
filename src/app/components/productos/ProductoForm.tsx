@@ -14,6 +14,10 @@ import { format } from 'date-fns';
 import { es } from 'date-fns/locale';
 import { toast } from '@/app/lib/notificaciones';
 import { ProductoFormDefaultTab } from './ProductoFormDefaultTab';
+import { CarteraNormativaTab, type CarteraNormativaCaptura } from './tabs/CarteraNormativaTab';
+import { normalizarParametrosCartera, validarParametrosCartera } from '../../../../supabase/functions/_shared/carteraEstado';
+import { normalizarParametrosReserva, validarParametrosReserva } from '../../../../supabase/functions/_shared/reservas';
+import { normalizarParametrosDevengo, validarParametrosDevengo } from '../../../../supabase/functions/_shared/productoDevengo';
 import { AvisosTab } from './tabs/AvisosTab';
 import { CaptacionTab } from './tabs/CaptacionTab';
 import { TasaInversionTab } from './tabs/TasaInversionTab';
@@ -300,6 +304,20 @@ export function ProductoForm({
         return;
       }
 
+      // Cartera normativa: no se guarda un parámetro inválido (lo usa el cierre diario).
+      const erroresCartera = !isSeguros
+        ? {
+          ...validarParametrosDevengo(carteraNormativa), ...validarParametrosCartera(carteraNormativa),
+          ...validarParametrosReserva(carteraNormativa),
+        } : {};
+      if (Object.keys(erroresCartera).length) {
+        setActiveTab('cartera-normativa');
+        toast.error('Revise la pestaña Cartera normativa', {
+          description: Object.values(erroresCartera).join(' · '),
+        });
+        return;
+      }
+
       // Recolectar datos de todos los tabs (maestro-detalle)
       const productToSave = {
         ...formData,
@@ -387,6 +405,13 @@ export function ProductoForm({
         expedientesElectronicos: expedientesRef.current?.getData() || [],
         autorizacion: efectivoAutorizacion,
         motorContable: motorContable,
+        // Se guarda completo (con defaults) para que el backend no dependa de la UI.
+        ...(!isSeguros ? {
+          carteraNormativa: {
+            ...normalizarParametrosDevengo(carteraNormativa), ...normalizarParametrosCartera(carteraNormativa),
+            ...normalizarParametrosReserva(carteraNormativa),
+          },
+        } : {}),
         plantillas: plantillasRef.current?.getData() || [],
       };
 
@@ -552,6 +577,7 @@ export function ProductoForm({
     { id: 'amortizaciones', label: 'Amortizaciones' },
     { id: 'autorizacion', label: 'Autorización' },
     { id: 'motor-contable', label: 'Motor Contable' },
+    { id: 'cartera-normativa', label: 'Cartera normativa' },
     { id: 'garantias', label: 'Bienes' },
     { id: 'impuestos', label: 'Impuestos' },
     { id: 'paquetes', label: 'Paquetes' },
@@ -645,6 +671,10 @@ export function ProductoForm({
     return product?.autorizacionNiveles && product.autorizacionNiveles.length > 0 ? product.autorizacionNiveles : [];
   });
   const efectivoAutorizacion = autorizacionState;
+
+  const [carteraNormativa, setCarteraNormativa] = useState<CarteraNormativaCaptura>(
+    () => (product?.carteraNormativa ?? {}) as CarteraNormativaCaptura,
+  );
 
   const [motorContable, setMotorContable] = useState<any[]>(() => {
     if (isCreate) return [];
@@ -1203,6 +1233,14 @@ export function ProductoForm({
                   storagePrefix="linea"
                 />
               </div>
+            )}
+
+            {activeTab === 'cartera-normativa' && !isSeguros && (
+              <CarteraNormativaTab
+                value={carteraNormativa}
+                onChange={setCarteraNormativa}
+                readOnly={isView}
+              />
             )}
 
             {activeTab === 'motor-contable' && (

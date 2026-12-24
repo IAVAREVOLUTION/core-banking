@@ -180,6 +180,8 @@ export interface Product {
   autorizacionNiveles?: any[];
   eventoContable?: any[];
   motorContable?: any[];
+  /** Ciclo de deterioro y rehabilitación (J_PRODUCTOS.data.carteraNormativa). Ver _shared/carteraEstado.ts. */
+  carteraNormativa?: Record<string, number | string>;
 
   // Campos del sistema
   usuarioRegistro: string;

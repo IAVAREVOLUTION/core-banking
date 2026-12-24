@@ -2976,6 +2976,15 @@ const deleteCatalogoDocumentoHandler = async (c: any) => {
 // ═══════════════════════════════════════════════════════════════════
 const PREFIX = "/make-server-7e2d13d9";
 
+// Estatus de los avisos de vencimiento (J_FACTURAS). Los de crédito (sub_tipo Amortizacion,
+// Liquidacion) usan Exigible / Parcial / Vencida / Pagada; los demás conservan Pendiente /
+// Pagado / Vencido. Se leen ambos.
+const esAvisoPagado = (e: unknown) => e === 'Pagado' || e === 'Pagada';
+const esAvisoVencido = (e: unknown) => e === 'Vencido' || e === 'Vencida';
+const esAvisoCancelado = (e: unknown) => /^cancel/i.test(String(e ?? ''));
+const esAvisoCredito = (subTipo: unknown) => ['Amortizacion', 'Liquidacion'].includes(String(subTipo ?? '').trim());
+const estatusPagadoDe = (subTipo: unknown) => (esAvisoCredito(subTipo) ? 'Pagada' : 'Pagado');
+
 // ── Rutas CON prefijo (caso A) ──
 app.get(`${PREFIX}/health`, healthHandler);
 app.get(`${PREFIX}/seed-credito`, seedCreditoHandler);
@@ -3937,7 +3946,8 @@ const carteraAmortizacionesHandler = async (c: any) => {
       `;
       const facturadaMap: Record<string, string> = {};
       for (const f of facturaLinks) {
-        facturadaMap[String(f.amortizacion_id)] = f.estatus === 'Pagado' ? 'Pagada' : 'Facturada';
+        if (esAvisoCancelado(f.estatus)) continue;
+        facturadaMap[String(f.amortizacion_id)] = esAvisoPagado(f.estatus) ? 'Pagada' : 'Facturada';
       }
       const rows = amortRows.map((a: any) => ({
         ...a,
@@ -3983,8 +3993,8 @@ const carteraAmortizacionesHandler = async (c: any) => {
       LEFT JOIN "EFINANCIANET_DB"."J_CALEN_PAGOS_AMORTIZA" a ON a.id = f.amortizacion_id
       WHERE f.solicitud_id = ${solicitudId}::uuid AND f.amortizacion_id IS NOT NULL
     `;
-    const pagadoSet = new Set(facturaLinks2.filter((f: any) => f.estatus === 'Pagado').map((f: any) => Number(f.numero_pago)));
-    const facturadoSet = new Set(facturaLinks2.map((f: any) => Number(f.numero_pago)));
+    const pagadoSet = new Set(facturaLinks2.filter((f: any) => esAvisoPagado(f.estatus)).map((f: any) => Number(f.numero_pago)));
+    const facturadoSet = new Set(facturaLinks2.filter((f: any) => !esAvisoCancelado(f.estatus)).map((f: any) => Number(f.numero_pago)));
 
     // Path 2b: fallback por fecha_compromiso (para creditos con amortizaciones JSONB — amortizacion_id=null)
     const facturasPorFecha = await sql`
@@ -3993,8 +4003,12 @@ const carteraAmortizacionesHandler = async (c: any) => {
       WHERE solicitud_id = ${solicitudId}::uuid AND sub_tipo IN ('Amortizacion', 'Aportacion')
     `;
     const fechaStatusMap: Record<string, string> = {};
+    // Aviso emitido → Facturada; pagado → Pagada (sea cual sea la fecha); vencido sin pagar → Vencida.
+    // Un aviso cancelado (reestructura, liquidación) ya no factura la amortización.
     for (const f of facturasPorFecha) {
-      if (f.fecha) fechaStatusMap[f.fecha] = f.estatus === 'Pagado' ? 'Pagada' : 'Facturada';
+      if (!f.fecha || esAvisoCancelado(f.estatus)) continue;
+      const e = esAvisoPagado(f.estatus) ? 'Pagada' : esAvisoVencido(f.estatus) ? 'Vencida' : 'Facturada';
+      if (fechaStatusMap[f.fecha] !== 'Pagada') fechaStatusMap[f.fecha] = e;
     }
 
     const normDate = (d: string) => {
@@ -4463,11 +4477,11 @@ const restablecerLineaSiDisposicionLiquidada = async (
         WHERE a.cotizacion_id = ${disposicionId}::uuid) AS periodos,
       (SELECT COUNT(DISTINCT a.id)::int FROM "EFINANCIANET_DB"."J_CALEN_PAGOS_AMORTIZA" a
         JOIN "EFINANCIANET_DB"."J_FACTURAS" f ON f.amortizacion_id = a.id
-        WHERE a.cotizacion_id = ${disposicionId}::uuid AND f.estatus = 'Pagado') AS periodos_pagados,
+        WHERE a.cotizacion_id = ${disposicionId}::uuid AND f.estatus IN ('Pagado', 'Pagada')) AS periodos_pagados,
       (SELECT COUNT(*)::int FROM "EFINANCIANET_DB"."J_FACTURAS" f
-        WHERE f.solicitud_id = ${disposicionId}::uuid AND COALESCE(f.estatus, 'Pendiente') NOT IN ('Pagado', 'Cancelado')) AS avisos_pendientes,
+        WHERE f.solicitud_id = ${disposicionId}::uuid AND COALESCE(f.estatus, 'Pendiente') NOT IN ('Pagado', 'Pagada', 'Cancelado')) AS avisos_pendientes,
       (SELECT COUNT(*)::int FROM "EFINANCIANET_DB"."J_FACTURAS" f
-        WHERE f.solicitud_id = ${disposicionId}::uuid AND f.estatus = 'Pagado') AS avisos_pagados
+        WHERE f.solicitud_id = ${disposicionId}::uuid AND f.estatus IN ('Pagado', 'Pagada')) AS avisos_pagados
   `;
   const saldoDisp = parseFloat(String(disp.saldo_actual ?? '0').replace(/[^0-9.-]/g, '')) || 0;
   const liquidada = (est?.avisos_pendientes ?? 1) === 0 && (est?.avisos_pagados ?? 0) > 0
@@ -4537,7 +4551,7 @@ const carteraMarcarPagadoHandler = async (c: any) => {
       LIMIT 1
     `;
     if (!factura) return c.json({ ok: false, error: 'Factura no encontrada' }, 404);
-    if (factura.estatus === 'Pagado') return c.json({ ok: true, idempotente: true });
+    if (esAvisoPagado(factura.estatus)) return c.json({ ok: true, idempotente: true });
 
     const monto = parseFloat(String(factura.monto || '0')) || 0;
     const noCuenta = factura.no_cuenta || '';
@@ -4566,8 +4580,9 @@ const carteraMarcarPagadoHandler = async (c: any) => {
     const esComisionGPO = String(factura.sub_tipo || '').trim() === 'ComisionGPO';
 
     // 2. Actualizar J_FACTURAS → Pagado
-    await sql`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = 'Pagado' WHERE id = ${facturaId}::bigint`;
-    console.log(`${LOG} J_FACTURAS estatus=Pagado — id: ${facturaId}`);
+    const estatusPagado = estatusPagadoDe(factura.sub_tipo);
+    await sql`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = ${estatusPagado} WHERE id = ${facturaId}::bigint`;
+    console.log(`${LOG} J_FACTURAS estatus=${estatusPagado} — id: ${facturaId}`);
 
     // 3. Si hay amortizacion_id, buscar todas las facturas de esa amortizacion y marcar en J_CALEN_PAGOS_AMORTIZA si tiene columna estatus
     // (El estatus de la amortizacion se deriva de J_FACTURAS.estatus en el GET, así que esto es suficiente)
@@ -4743,8 +4758,12 @@ const carteraAplicarPagoHandler = async (c: any) => {
           SELECT COUNT(*)::int AS n FROM "EFINANCIANET_DB"."J_FACTURAS_DETALLE"
           WHERE factura_id = ${fid} AND COALESCE(estatus, 'Pendiente') <> 'Pagado'
         `;
+        const [fx] = await tx`SELECT sub_tipo, estatus FROM "EFINANCIANET_DB"."J_FACTURAS" WHERE id = ${fid}`;
         if ((pend?.n ?? 1) === 0) {
-          await tx`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = 'Pagado' WHERE id = ${fid}`;
+          await tx`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = ${estatusPagadoDe(fx?.sub_tipo)} WHERE id = ${fid}`;
+        } else if (esAvisoCredito(fx?.sub_tipo) && !esAvisoVencido(fx?.estatus)) {
+          // Aviso de crédito pagado en parte: Parcial (si ya venció sigue Vencida).
+          await tx`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = 'Parcial' WHERE id = ${fid}`;
         }
       }
 
@@ -4761,6 +4780,9 @@ const carteraAplicarPagoHandler = async (c: any) => {
     // Movimientos (después del commit; no bloquean, igual que /pagar).
     const noSol = String(body.no_sol || '');
     try {
+      // Mismo nombre de crédito que el cargo de "Pagar exigible" (devengo-normativo): no_cuenta, si no no_sol.
+      const [credClave] = await sql`SELECT no_cuenta, no_sol FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${solicitudId}::uuid`;
+      const claveCredito = String(credClave?.no_cuenta || credClave?.no_sol || noSol);
       const [eje] = await sql`SELECT saldo_actual FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${cuentaEjeId}::uuid`;
       let saldoEje = parseFloat(String(eje?.saldo_actual ?? '0').replace(/[^0-9.-]/g, '')) || 0;
       if (montoPago > 0) {
@@ -4773,7 +4795,7 @@ const carteraAplicarPagoHandler = async (c: any) => {
       if (totalAplicado > 0) {
         saldoEje = r2(saldoEje - totalAplicado);
         await escribirMovimientoEnCuenta(cuentaEjeId, {
-          tipo: 'Cargo', concepto: `Aplicación de pago a crédito ${noSol}`.trim(), referencia, monto: totalAplicado,
+          tipo: 'Cargo', concepto: `Pago de Crédito ${claveCredito}`.trim(), referencia, monto: totalAplicado,
           fechaOperacion: fechaPago, estatus: 'Aplicado', origenCreacion: 'Aplicación de Pagos',
         }, saldoEje);
         const [cred] = await sql`SELECT saldo_actual FROM "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" WHERE id = ${solicitudId}::uuid`;
@@ -4901,7 +4923,7 @@ const carteraActualizarSolicitudExtHandler = async (c: any) => {
           SELECT COUNT(*)::int AS cnt
           FROM "EFINANCIANET_DB"."J_FACTURAS" f
           JOIN "EFINANCIANET_DB"."J_CALEN_PAGOS_AMORTIZA" a ON a.id = f.amortizacion_id
-          WHERE a.cotizacion_id = ${solicitudId}::uuid AND f.estatus = 'Pagado'
+          WHERE a.cotizacion_id = ${solicitudId}::uuid AND f.estatus IN ('Pagado', 'Pagada')
         `;
         if ((countRow.cnt || 0) > 0) {
           await sql`
@@ -4943,10 +4965,10 @@ const carteraActualizarSolicitudExtHandler = async (c: any) => {
 
         // Aplicar pago a todas las facturas pendientes (J_PAGOS: solicitud_id, factura_id, fecha_pago, monto_pagado, forma_pago, estatus)
         const pendingFacturas = await sql`
-          SELECT f.id, f.monto_transaccion
+          SELECT f.id, f.monto_transaccion, f.sub_tipo
           FROM "EFINANCIANET_DB"."J_FACTURAS" f
           JOIN "EFINANCIANET_DB"."J_CALEN_PAGOS_AMORTIZA" a ON a.id = f.amortizacion_id
-          WHERE a.cotizacion_id = ${solicitudId}::uuid AND f.estatus = 'Pendiente'
+          WHERE a.cotizacion_id = ${solicitudId}::uuid AND f.estatus IN ('Pendiente', 'Exigible', 'Parcial', 'Vencido', 'Vencida')
         `;
         for (const fac of pendingFacturas) {
           const montoFac = parseFloat(String(fac.monto_transaccion).replace(/[$,\s]/g, '')) || 0;
@@ -4956,7 +4978,7 @@ const carteraActualizarSolicitudExtHandler = async (c: any) => {
               (factura_id, fecha_pago, monto_pagado, forma_pago, estatus)
             VALUES (${fac.id}, ${fecha}::date, ${montoFac}, 'Liquidación', 'Aplicado')
           `;
-          await sql`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = 'Pagado' WHERE id = ${fac.id}`;
+          await sql`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = ${estatusPagadoDe(fac.sub_tipo)} WHERE id = ${fac.id}`;
         }
 
         await sql`UPDATE "EFINANCIANET_DB"."J_CUENTAS_CORP_CLIENTES" SET estatus_sol = 'Finiquitado' WHERE id = ${solicitudId}::uuid`;
@@ -5274,7 +5296,10 @@ const contableEventosGetHandler = async (c: any) => {
           FROM "EFINANCIANET_DB"."J_GL_JOURNAL_ENCABEZADO" j
           WHERE j.account_id = ${sid}::uuid
              OR j.data->>'solicitud_id' = ${sid}
-          ORDER BY j.created_at DESC
+             -- Pólizas del devengo normativo agrupadas por producto: el crédito participa vía el auxiliar.
+             OR j.id IN (SELECT a.journal_id FROM "EFINANCIANET_DB"."J_AUXILIAR_CONTABLE" a
+                         WHERE a.credito_id = ${sid}::uuid AND a.journal_id IS NOT NULL)
+          ORDER BY j.journal_date DESC, j.created_at DESC
         `
       : await sql`
           SELECT j.id, j.event_code as codigo, j.status as estatus,
@@ -5290,7 +5315,11 @@ const contableEventosGetHandler = async (c: any) => {
         codigo:      d.codigo    || r.codigo,
         evento:      d.evento    || r.codigo,
         prompt_ia:   d.prompt_ia || '',
-        estatus:     r.estatus === 'creada' ? 'Creado' : r.estatus === 'procesada' ? 'Procesado' : (r.estatus || 'Creado'),
+        // Las pólizas del devengo normativo (cierre diario / en línea) nacen con su detalle:
+        // ya están generadas y no admiten "Generar Póliza" de nuevo.
+        estatus:     d.origen === 'devengo-normativo' ? 'procesada'
+                   : r.estatus === 'creada' ? 'Creado' : r.estatus === 'procesada' ? 'Procesado' : (r.estatus || 'Creado'),
+        origen:      d.origen || null,
         poliza:      d.poliza    || null,
         // Póliza de pago: aviso y pagos (J_PAGOS) que contabilizó.
         factura_id:  d.factura_id ?? null,
