@@ -52,10 +52,10 @@ test('Pagar exigible → avisos, amortizaciones, pagos, cuenta EJE y pólizas', 
     await expect(page.getByText(`DEMO-GOB-${CREDITO}`).first()).toBeVisible({ timeout: 120_000 });
 
     const pestanas: [string, RegExp | string][] = [
-      ['Avisos de Vencimiento', 'Pagado'],
+      ['Avisos de Vencimiento', 'Pagada'],
       ['Amortizaciones', 'Pagada'],
       // Formulario de pagos nuevos: sólo queda pendiente el aviso de la cuota 4 (por vencer).
-      ['Aplicación de Pagos', /Avisos de vencimiento pendientes \(1\)/i],
+      ['Aplicación de Pagos', /no tiene avisos pendientes de pago/i], // el aviso de la cuota siguiente se emite al vencer
       ['Movimientos', /Pago de Crédito — cuotas 1, 2, 3/],
       ['Generación Contable', /EVT_CR_PAGO/],
     ];

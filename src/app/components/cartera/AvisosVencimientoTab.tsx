@@ -1,12 +1,14 @@
 import { useEffect } from 'react';
 import { useAvisos, formatMoney, fmtDate } from '../../hooks/useCarteraDB';
 
+// Avisos de crédito: Exigible, Parcial, Vencida, Pagada (Cancelado). Se leen también los
+// estatus anteriores en masculino (Pendiente, Pagado, Vencido).
 const ESTATUS_COLOR: Record<string, string> = {
+  Exigible:  'bg-amber-50 text-amber-700 border-amber-200',
   Pendiente: 'bg-amber-50 text-amber-700 border-amber-200',
   Pagada:    'bg-green-50 text-green-700 border-green-200',
   Vencida:   'bg-red-50 text-red-700 border-red-200',
   Cancelada: 'bg-gray-100 text-gray-500 border-gray-200',
-  // J_FACTURAS guarda el estatus en masculino (aviso): Pagado, Vencido, Cancelado, Parcial.
   Pagado:    'bg-green-50 text-green-700 border-green-200',
   Vencido:   'bg-red-50 text-red-700 border-red-200',
   Parcial:   'bg-blue-50 text-blue-700 border-blue-200',

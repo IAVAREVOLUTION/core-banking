@@ -288,11 +288,10 @@ export function CarteraNormativaTab({ value, onChange, readOnly = false }: Props
       <section className="border border-gray-200 rounded p-4 bg-white">
         <div className="flex items-center gap-2">
           <h4 className="text-xs font-semibold text-gray-800">Estimaciones preventivas (reservas)</h4>
-          <span className="text-[11px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200">Valores de ejemplo</span>
         </div>
         <p className="text-[11px] text-gray-500 mb-3">
           Reserva = PI de la etapa × SP × EI (capital + interés devengado no cobrado). En Etapa 3 el interés devengado se reserva al 100 %.
-          El Cierre de Día constituye o libera la diferencia (EVT_CR_RESERVA). Los porcentajes no provienen de una metodología calibrada.
+          El Cierre de Día constituye o libera la diferencia (EVT_CR_RESERVA).
         </p>
         <div className="grid grid-cols-4 gap-x-5 gap-y-4">
           {CAMPOS_RESERVA_UI.map(f => {

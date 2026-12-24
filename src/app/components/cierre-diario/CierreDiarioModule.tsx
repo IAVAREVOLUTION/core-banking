@@ -71,7 +71,7 @@ interface Estado {
   reservas?: ReservasVista;
 }
 
-/** Estimaciones preventivas (GET /eod/estado → reservas). PI y SP son valores de ejemplo. */
+/** Estimaciones preventivas (GET /eod/estado → reservas). PI y SP salen del Taller de Producto. */
 interface ReservasVista {
   total: number;
   por_etapa: { etapa: number; creditos: number; ei: number; reserva: number }[];
@@ -846,7 +846,6 @@ function PanelReservas({ reservas }: { reservas: ReservasVista }) {
           <h3 className="text-sm font-semibold text-white">Estimaciones preventivas para riesgos crediticios</h3>
           <p className="text-[11px] text-white/80">Reserva = PI de la etapa × SP × EI · en Etapa 3 el interés devengado al 100 % · cuenta 1399-01</p>
         </div>
-        <span className="text-[11px] px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-300 whitespace-nowrap">PI y SP: valores de ejemplo</span>
       </header>
       <div className="p-4 space-y-4">
         <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">

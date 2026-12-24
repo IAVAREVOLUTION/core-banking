@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
-  cortesEstadoCuenta, DIAS_EMISION_AVISO, exigibleAvisos, movimientosEje, planCartera, sumarDias,
+  cortesEstadoCuenta, exigibleAvisos, movimientosEje, planCartera, sumarDias,
   type CreditoCartera, type CuotaDevengo,
 } from '../../../supabase/functions/_shared/carteraSeed';
 import { calendarioMensual, ESCENARIOS } from '../../../supabase/functions/_shared/demoGobierno';
@@ -57,16 +57,18 @@ describe('Cartera de los créditos precargados', () => {
 
   it('Avisos con estatus a la fecha: pagados, vencidos y por vencer; las cuotas futuras no tienen aviso', () => {
     const app = planCartera(APP, FECHA);
-    expect(app.resumen).toEqual({ avisos: 13, pagados: 12, vencidos: 0, pendientes: 1 }); // la 13 vence el 31/01 (hoy)
-    expect(app.avisos.at(-1)).toMatchObject({ numero: 13, estatus: 'Pendiente', fechaCompromiso: '2026-01-31' });
+    // Fecha valor 30/01: la 13 vence el 31/01 y su aviso se emite al cerrar ese día.
+    expect(app.resumen).toEqual({ avisos: 12, pagados: 12, vencidos: 0, exigibles: 0 });
+    expect(app.avisos.some(a => a.numero === 13)).toBe(false);
 
     const infra = planCartera(INFRA, FECHA);
-    // 3 cuotas vencidas sin pagar y el aviso de la del 02/02, emitido el 23/01.
-    expect(infra.resumen).toEqual({ avisos: 4, pagados: 0, vencidos: 3, pendientes: 1 });
+    // 3 cuotas vencidas sin pagar; la del 02/02 todavía no tiene aviso.
+    expect(infra.resumen).toEqual({ avisos: 3, pagados: 0, vencidos: 3, exigibles: 0 });
 
-    expect(planCartera(BULLET, FECHA).resumen).toEqual({ avisos: 1, pagados: 0, vencidos: 1, pendientes: 0 });
-    // Primera cuota el 13/02: el aviso se emite el 03/02, después de la fecha del sistema.
+    expect(planCartera(BULLET, FECHA).resumen).toEqual({ avisos: 1, pagados: 0, vencidos: 1, exigibles: 0 });
     expect(planCartera(NUEVO, FECHA).resumen.avisos).toBe(0);
+    // Vence justo en la fecha valor → aviso Exigible (amortización Facturada).
+    expect(planCartera(APP, '2026-02-01').avisos.at(-1)).toMatchObject({ numero: 13, estatus: 'Exigible', fechaEmision: '2026-01-31' });
   });
 
   it('cada aviso desglosa interés, IVA del interés y capital en ese orden de prelación y suma su total', () => {
@@ -74,21 +76,21 @@ describe('Cartera de los créditos precargados', () => {
       expect(a.lineas.map(l => l.cve)).toEqual(['INTERES', 'IVA_INT', 'CAPITAL']);
       expect(a.lineas.map(l => l.orden)).toEqual([1, 2, 3]);
       expect(a.total).toBeCloseTo(a.lineas.reduce((s, l) => s + l.monto, 0), 2);
-      expect(a.fechaEmision).toBe(sumarDias(a.fechaCompromiso, -DIAS_EMISION_AVISO));
+      expect(a.fechaEmision).toBe(a.fechaCompromiso);
       expect(a.fechaEmision < FECHA).toBe(true);
       expect(a.documento).toMatch(/^AV-APP-2025-004-\d{2}$/);
     }
   });
 
   it('el aviso nunca se emite antes de la disposición', () => {
-    const corto: CreditoCartera = { ...NUEVO, fechaDesembolso: '2026-01-10', cuotas: cuotas(1_000, 1, '2026-01-15', 0) };
-    expect(planCartera(corto, FECHA).avisos[0].fechaEmision).toBe('2026-01-10');
+    const corto: CreditoCartera = { ...NUEVO, fechaDesembolso: '2026-01-15', cuotas: cuotas(1_000, 1, '2026-01-10', 0) };
+    expect(planCartera(corto, FECHA).avisos[0].fechaEmision).toBe('2026-01-15');
   });
 
   it('sólo los avisos pagados llevan pago, con la fecha de liquidación de la cuota', () => {
     const p = planCartera(APP, FECHA);
     for (const a of p.avisos) {
-      if (a.estatus === 'Pagado') expect(a.pago).toEqual({ fecha: a.fechaCompromiso, referencia: `PAG-APP-2025-004-${String(a.numero).padStart(2, '0')}` });
+      if (a.estatus === 'Pagada') expect(a.pago).toEqual({ fecha: a.fechaCompromiso, referencia: `PAG-APP-2025-004-${String(a.numero).padStart(2, '0')}` });
       else expect(a.pago).toBeNull();
     }
   });

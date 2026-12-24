@@ -74,7 +74,7 @@ import {
   cortesEstadoCuenta, exigibleAvisos, movimientosEje, planCartera, PRELACION_AVISO, type CreditoCartera, type CuotaDevengo,
 } from "../_shared/carteraSeed.ts";
 import {
-  cobradoPorConcepto, esFinDeMes, planSincronizacion, repartirEnLineas, type Concepto, type FacturaExistente,
+  cobradoPorConcepto, esFinDeMes, estatusAviso, planSincronizacion, repartirEnLineas, type Concepto, type FacturaExistente,
 } from "../_shared/carteraSync.ts";
 import { normalizarParametrosDevengo, type ParametrosDevengoProducto } from "../_shared/productoDevengo.ts";
 import { ajusteReserva, calcularReserva, normalizarParametrosReserva, type CalculoReserva, type ParametrosReserva } from "../_shared/reservas.ts";
@@ -740,7 +740,7 @@ async function diasMora(db: any, creditoId: string, fecha: string): Promise<numb
     WHERE solicitud_id = ${creditoId}::uuid
       AND sub_tipo = 'Amortizacion'
       AND COALESCE(tipo, 'Por Cobrar') <> 'Por Pagar'
-      AND estatus <> 'Pagado' AND estatus NOT ILIKE 'cancel%'
+      AND estatus NOT IN ('Pagado', 'Pagada') AND estatus NOT ILIKE 'cancel%'
       AND fecha_compromiso::date < ${fecha}::date`;
   return Math.max(0, Number(r?.dias || 0));
 }
@@ -1951,7 +1951,8 @@ function creditoEstadoCuenta(cuenta: any) {
  */
 async function sincronizarCartera(tx: any, creditoId: string, fechaPedida?: string | null) {
   const [param] = await tx`
-    SELECT estatus, fecha_desembolso::text AS fecha_desembolso, saldo_capital::float8 AS saldo_capital, es_reestructurado
+    SELECT estatus, fecha_desembolso::text AS fecha_desembolso, saldo_capital::float8 AS saldo_capital, es_reestructurado,
+           COALESCE(ultima_fecha_devengo, fecha_desembolso)::text AS fecha_valor
     FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid`;
   if (!param) return null;
   const cuenta = await leerCuentaCredito(tx, creditoId);
@@ -1965,7 +1966,8 @@ async function sincronizarCartera(tx: any, creditoId: string, fechaPedida?: stri
   const activo = param.estatus === "ACTIVO";
   const clave = String(cuenta.no_cuenta || cuenta.no_sol || creditoId.slice(0, 8));
   const facturas = await leerAvisosCartera(tx, creditoId);
-  const plan = planSincronizacion({ clave, fechaDesembolso: param.fecha_desembolso, fecha, activo, cuotas, facturas });
+  // Avisos a la fecha valor del crédito: la misma con la que Operaciones de crédito calcula lo exigible.
+  const plan = planSincronizacion({ clave, fechaDesembolso: param.fecha_desembolso, fecha, fechaValor: param.fecha_valor, activo, cuotas, facturas });
 
   for (const id of plan.borrar) {
     await tx`DELETE FROM "EFINANCIANET_DB"."J_FACTURAS_DETALLE" WHERE factura_id = ${id}`;
@@ -2072,7 +2074,7 @@ async function registrarPagoEnCartera(tx: any, creditoId: string, p: {
       const total = r2(lineas.reduce((s, l) => s + l.monto, 0));
       const liq = await insertarAviso(tx, creditoId, cuenta, {
         documento: `LIQ-${clave}-${p.fecha.split("-").join("")}`, fechaEmision: p.fecha, fechaCompromiso: p.fecha,
-        estatus: "Pagado", total, subTipo: "Liquidacion", lineas,
+        estatus: "Pagada", total, subTipo: "Liquidacion", lineas,
       });
       liquidacion = { id: liq.id, total };
       aplicado.push(...liq.lineas.map(l => ({ facturaId: liq.id, lineaId: l.id, cve: l.cve as Concepto, monto: l.monto })));
@@ -2087,17 +2089,23 @@ async function registrarPagoEnCartera(tx: any, creditoId: string, p: {
         (factura_id, factura_detalle_id, numero_referencia, fecha_pago, monto_pagado, forma_pago, estatus)
       VALUES (${a.facturaId}, ${a.lineaId}, ${p.referencia}, ${fechaPago}::timestamptz, ${a.monto}::numeric, 'Pago Referenciado', 'Aplicado')`;
   }
-  // Estatus de líneas y avisos según lo pagado.
+  // Estatus de líneas y avisos según lo pagado (Pagada / Vencida / Parcial / Exigible).
   const tocados = [...new Set(aplicado.map(a => a.facturaId))];
+  const [fv] = await tx`
+    SELECT COALESCE(ultima_fecha_devengo, fecha_desembolso)::text AS fecha_valor
+    FROM "EFINANCIANET_DB"."J_CREDITO_DEVENGO_PARAM" WHERE credito_id = ${creditoId}::uuid`;
+  const fechaValor = String(fv?.fecha_valor ?? p.fecha);
   for (const f of await leerAvisosCartera(tx, creditoId)) {
     if (!tocados.includes(f.id)) continue;
     for (const l of f.lineas) {
       await tx`UPDATE "EFINANCIANET_DB"."J_FACTURAS_DETALLE"
                SET estatus = ${l.pagado >= l.monto - 0.005 ? "Pagado" : l.pagado > 0 ? "Parcial" : "Pendiente"} WHERE id = ${l.id}`;
     }
-    if (f.lineas.every(l => l.pagado >= l.monto - 0.005)) {
-      await tx`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = 'Pagado' WHERE id = ${f.id}`;
-    }
+    const estatus = estatusAviso({
+      total: r2(f.lineas.reduce((s, l) => s + l.monto, 0)), pagado: r2(f.lineas.reduce((s, l) => s + l.pagado, 0)),
+      vencimiento: f.fecha_compromiso, fechaValor,
+    });
+    if (estatus !== f.estatus) await tx`UPDATE "EFINANCIANET_DB"."J_FACTURAS" SET estatus = ${estatus} WHERE id = ${f.id}`;
   }
 
   // Movimientos: abono al crédito (saldo = capital insoluto) y cargo a la cuenta EJE.

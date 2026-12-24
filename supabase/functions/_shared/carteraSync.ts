@@ -9,20 +9,41 @@
  *   Aplicación de Pagos   → J_PAGOS por línea del aviso (pagos hechos en el devengo)
  *   Movimientos           → data.movimientos del crédito y de la cuenta EJE
  *
- * Reglas a la fecha operativa F (la siguiente por cerrar), las mismas de la precarga:
- *   el aviso se emite DIAS_EMISION_AVISO días antes del vencimiento (o al disponer);
- *   cuota pagada → Pagado · vencimiento < F sin pagar → Vencido · emitido → Pendiente.
- * Un aviso con pagos de Cartera que el devengo aún no cobra conserva su estatus Pagado.
+ * Reglas a la fecha valor del crédito V (su último día devengado), las mismas de la precarga:
+ *   el aviso se emite cuando V llega al vencimiento (la cuota se vuelve exigible) y la
+ *   amortización queda Facturada. Estatus del aviso (estatusAviso):
+ *     pagado al 100 %, sea cual sea la fecha      → Pagada   (amortización Pagada)
+ *     vencido (vencimiento < V) sin pagar al 100 % → Vencida
+ *     pagado en parte, aún sin vencer              → Parcial
+ *     emitido sin pagos (vencimiento = V)          → Exigible (amortización Facturada)
+ * Una cuota pagada o abonada antes de vencer también tiene su aviso (emitido al pagarse).
+ * Lo pagado sale de las líneas del aviso (pagos de Cartera) o del devengo, lo que sea mayor.
+ * Los estatus anteriores (Pagado, Vencido, Pendiente) se leen igual y se migran al sincronizar.
  * Los avisos propios (AV-…) sin pagos se borran si dejan de corresponder (reversión del
  * cierre); los ajenos (creados en Cartera) se cancelan si su cuota ya no existe
  * (reestructura) o si el crédito ya se liquidó.
  *
  * Cálculo puro: lo usan la Edge Function y las pruebas.
  */
-import { DIAS_EMISION_AVISO, PRELACION_AVISO, sumarDias, type CuotaDevengo, type LineaAviso } from './carteraSeed.ts';
+import { PRELACION_AVISO, sumarDias, type CuotaDevengo, type LineaAviso } from './carteraSeed.ts';
 
 export type Concepto = LineaAviso['cve'];
-export type EstatusAviso = 'Pagado' | 'Vencido' | 'Pendiente' | 'Cancelado';
+export type EstatusAviso = 'Exigible' | 'Parcial' | 'Vencida' | 'Pagada' | 'Cancelado';
+
+/** Pagada también acepta el estatus anterior (Pagado). */
+export const esAvisoPagado = (e: string | null | undefined) => e === 'Pagada' || e === 'Pagado';
+export const esAvisoCancelado = (e: string | null | undefined) => /^cancel/i.test(String(e ?? ''));
+
+/**
+ * Estatus de un aviso de vencimiento a la fecha valor del crédito: Pagada (100 %, en
+ * cualquier fecha) · Vencida (vencido sin pagar al 100 %) · Parcial (abonado, sin vencer)
+ * · Exigible (emitido, sin pagos).
+ */
+export function estatusAviso(x: { total: number; pagado: number; vencimiento: string | null; fechaValor: string; pagada?: boolean }): Exclude<EstatusAviso, 'Cancelado'> {
+  if (x.pagada || (x.total > 0 && x.pagado >= x.total - 0.005)) return 'Pagada';
+  if (x.vencimiento && x.vencimiento < x.fechaValor) return 'Vencida';
+  return x.pagado > 0.005 ? 'Parcial' : 'Exigible';
+}
 
 export interface LineaExistente { id: number; cve: string; monto: number; pagado: number }
 export interface FacturaExistente {
@@ -75,12 +96,15 @@ export function planSincronizacion(a: {
   fechaDesembolso: string;
   /** Fecha operativa: la siguiente por cerrar. */
   fecha: string;
+  /** Fecha valor del crédito (último día devengado). Si falta: el día anterior a `fecha`. */
+  fechaValor?: string;
   /** false: crédito liquidado o prepagado (no se emiten avisos nuevos). */
   activo: boolean;
   cuotas: CuotaDevengo[];
   facturas: FacturaExistente[];
 }): PlanSincronizacion {
   const plan: PlanSincronizacion = { crear: [], estatus: [], borrar: [], montos: [] };
+  const fechaValor = a.fechaValor ?? sumarDias(a.fecha, -1);
   const vigentes = a.facturas
     .filter(f => f.sub_tipo === 'Amortizacion' && f.estatus !== 'Cancelado')
     .sort((x, y) => x.id - y.id);
@@ -92,10 +116,17 @@ export function planSincronizacion(a: {
   for (const q of [...a.cuotas].sort((x, y) => x.numero - y.numero)) {
     const pagada = q.estatus_cuota === 'PAGADA';
     const abonada = q.monto_pagado > 0;
-    const emision = maxIso(sumarDias(q.fecha_vencimiento, -DIAS_EMISION_AVISO), a.fechaDesembolso);
-    const emitido = pagada || abonada || emision < a.fecha;
-    const objetivo: Exclude<EstatusAviso, 'Cancelado'> = pagada ? 'Pagado' : q.fecha_vencimiento < a.fecha ? 'Vencido' : 'Pendiente';
+    const emision = maxIso(q.fecha_vencimiento, a.fechaDesembolso);
+    const emitido = pagada || abonada || q.fecha_vencimiento <= fechaValor;
     const f = porFecha.get(q.fecha_vencimiento);
+    const totalCuota = r2(q.capital + q.interes + q.iva);
+    const objetivo = estatusAviso({
+      total: f ? r2(f.lineas.reduce((s, l) => s + l.monto, 0)) || totalCuota : totalCuota,
+      pagado: Math.max(q.monto_pagado, f ? pagos(f) : 0),
+      vencimiento: q.fecha_vencimiento, fechaValor,
+      // Pagada en el devengo, o en Cartera aunque el devengo aún no la cobre.
+      pagada: pagada || (!!f && esAvisoPagado(f.estatus) && pagos(f) > 0),
+    });
 
     if (!f) {
       if (!emitido || (!a.activo && !pagada && !abonada)) continue;
@@ -109,8 +140,7 @@ export function planSincronizacion(a: {
     usadas.add(f.id);
     const conPagos = pagos(f) > 0;
     if (!emitido && esAvisoPropio(f) && !conPagos) { plan.borrar.push(f.id); continue; }
-    if (f.estatus === 'Pagado' && conPagos) continue;        // pagado en Cartera, el devengo aún no lo cobra
-    if (!a.activo && !pagada) { cambiar(f, 'Cancelado'); continue; }
+    if (!a.activo && objetivo !== 'Pagada') { cambiar(f, 'Cancelado'); continue; }
     cambiar(f, objetivo);
 
     // Importe al día mientras el aviso no tenga pagos (sólo las líneas de crédito).
@@ -126,9 +156,12 @@ export function planSincronizacion(a: {
     }
   }
 
+  // Aviso de liquidación con el estatus anterior (Pagado) → Pagada.
+  for (const f of a.facturas) if (f.sub_tipo === 'Liquidacion' && f.estatus === 'Pagado') cambiar(f, 'Pagada');
+
   // Avisos cuya cuota ya no existe (reestructura) o duplicados de la misma fecha.
   for (const f of vigentes) {
-    if (usadas.has(f.id) || f.estatus === 'Pagado') continue;
+    if (usadas.has(f.id) || esAvisoPagado(f.estatus)) continue;
     if (esAvisoPropio(f) && pagos(f) === 0) plan.borrar.push(f.id);
     else cambiar(f, 'Cancelado');
   }

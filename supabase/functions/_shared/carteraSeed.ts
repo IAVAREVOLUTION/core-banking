@@ -11,9 +11,10 @@
  *   - Estado de Cuenta    → cortes mensuales que genera la pantalla al terminar
  *
  * Estatus a la fecha del sistema F (la que se va a cerrar):
- *   cuota pagada                                → aviso Pagado, líneas pagadas, pago aplicado
- *   vencida sin pagar (vencimiento < F)         → aviso Vencido
- *   por vencer con aviso emitido (emisión < F)  → aviso Pendiente
+ * (la fecha valor de los créditos es el día anterior, V = F − 1):
+ *   cuota pagada                                → aviso Pagada, líneas pagadas, pago aplicado
+ *   vencida sin pagar (vencimiento < V)         → aviso Vencida
+ *   vence justo en V (se emite ese día)         → aviso Exigible (amortización Facturada)
  *   futura                                      → sin aviso (amortización Pendiente)
  *
  * Cálculo puro: lo usan la Edge Function y las pruebas.
@@ -46,7 +47,7 @@ export interface AvisoCartera {
   documento: string;
   fechaEmision: string;
   fechaCompromiso: string;
-  estatus: 'Pagado' | 'Vencido' | 'Pendiente';
+  estatus: 'Pagada' | 'Vencida' | 'Exigible';
   total: number;
   lineas: LineaAviso[];
   /** Sólo si está pagado: fecha y referencia del pago aplicado. */
@@ -70,7 +71,6 @@ export interface MovimientoCuenta {
 }
 
 /** Días antes del vencimiento en que se emite el aviso. */
-export const DIAS_EMISION_AVISO = 10;
 /** Prelación de las líneas del aviso (la misma que se carga en el Taller). */
 export const PRELACION_AVISO: { cve: LineaAviso['cve']; desc: string }[] = [
   { cve: 'INTERES', desc: 'Interés' },
@@ -91,6 +91,7 @@ const maxIso = (a: string, b: string) => (a > b ? a : b);
 
 /** Plan de Cartera de un crédito a la fecha del sistema `fecha`. */
 export function planCartera(c: CreditoCartera, fecha: string) {
+  const fechaValor = sumarDias(fecha, -1);
   const cuotas = [...c.cuotas].sort((a, b) => a.numero - b.numero);
   let saldo = c.principal;
   const simulacion = cuotas.map(q => {
@@ -112,8 +113,8 @@ export function planCartera(c: CreditoCartera, fecha: string) {
   const avisos: AvisoCartera[] = [];
   for (const q of cuotas) {
     const pagada = q.estatus_cuota === 'PAGADA';
-    const emision = maxIso(sumarDias(q.fecha_vencimiento, -DIAS_EMISION_AVISO), c.fechaDesembolso);
-    if (!pagada && emision >= fecha) continue; // aviso aún no emitido
+    const emision = maxIso(q.fecha_vencimiento, c.fechaDesembolso); // se emite al vencer
+    if (!pagada && q.fecha_vencimiento > fechaValor) continue;     // aviso aún no emitido
     const montos: Record<LineaAviso['cve'], number> = { CAPITAL: r2(q.capital), INTERES: r2(q.interes), IVA_INT: r2(q.iva) };
     const lineas = PRELACION_AVISO
       .map((p, i) => ({ cve: p.cve, desc: p.desc, monto: montos[p.cve], orden: i + 1 }))
@@ -123,7 +124,7 @@ export function planCartera(c: CreditoCartera, fecha: string) {
       documento: `AV-${c.clave}-${pad(q.numero)}`,
       fechaEmision: emision,
       fechaCompromiso: q.fecha_vencimiento,
-      estatus: pagada ? 'Pagado' : q.fecha_vencimiento < fecha ? 'Vencido' : 'Pendiente',
+      estatus: pagada ? 'Pagada' : q.fecha_vencimiento < fechaValor ? 'Vencida' : 'Exigible',
       total: r2(lineas.reduce((s, l) => s + l.monto, 0)),
       lineas,
       pago: pagada ? { fecha: q.fecha_liquidacion || q.fecha_vencimiento, referencia: `PAG-${c.clave}-${pad(q.numero)}` } : null,
@@ -153,9 +154,9 @@ export function planCartera(c: CreditoCartera, fecha: string) {
     fechaFin: cuotas.length ? cuotas[cuotas.length - 1].fecha_vencimiento : c.fechaDesembolso,
     resumen: {
       avisos: avisos.length,
-      pagados: avisos.filter(a => a.estatus === 'Pagado').length,
-      vencidos: avisos.filter(a => a.estatus === 'Vencido').length,
-      pendientes: avisos.filter(a => a.estatus === 'Pendiente').length,
+      pagados: avisos.filter(a => a.estatus === 'Pagada').length,
+      vencidos: avisos.filter(a => a.estatus === 'Vencida').length,
+      exigibles: avisos.filter(a => a.estatus === 'Exigible').length,
     },
   };
 }
@@ -204,7 +205,7 @@ export function movimientosEje(creditos: CreditoCartera[], fecha: string, deposi
 /** Lo que falta por pagar a la fecha: avisos vencidos y por vencer (para dimensionar la cuenta EJE). */
 export function exigibleAvisos(creditos: CreditoCartera[], fecha: string): number {
   return r2(creditos.reduce((s, c) => s + planCartera(c, fecha).avisos
-    .filter(a => a.estatus !== 'Pagado').reduce((t, a) => t + a.total, 0), 0));
+    .filter(a => a.estatus !== 'Pagada').reduce((t, a) => t + a.total, 0), 0));
 }
 
 /** Cortes de estado de cuenta: fin de cada mes desde la disposición y el día anterior a la fecha del sistema. */

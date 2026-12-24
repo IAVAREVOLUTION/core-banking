@@ -5,7 +5,7 @@
  */
 import { describe, it, expect } from 'vitest';
 import {
-  cobradoPorConcepto, esFinDeMes, planSincronizacion, repartirEnLineas,
+  cobradoPorConcepto, esFinDeMes, estatusAviso, planSincronizacion, repartirEnLineas,
   type FacturaExistente,
 } from '../../../supabase/functions/_shared/carteraSync';
 import type { CuotaDevengo } from '../../../supabase/functions/_shared/carteraSeed';
@@ -28,35 +28,85 @@ const base = { clave: 'X', fechaDesembolso: '2026-01-13', activo: true };
 describe('planSincronizacion()', () => {
   const cuotas = [cuota(1, '2026-02-13'), cuota(2, '2026-03-13'), cuota(3, '2026-04-13')];
 
-  it('emite el aviso 10 días antes del vencimiento, al cerrar ese día', () => {
-    // Cerrado el 02-feb (F = 03-feb): la cuota del 13-feb se emite (emisión 03-feb < F? no → todavía no).
-    expect(planSincronizacion({ ...base, fecha: '2026-02-03', cuotas, facturas: [] }).crear).toEqual([]);
-    const p = planSincronizacion({ ...base, fecha: '2026-02-04', cuotas, facturas: [] });
-    expect(p.crear.map(a => [a.documento, a.fechaEmision, a.estatus, a.total])).toEqual([['AV-X-01', '2026-02-03', 'Pendiente', 1_116]]);
+  it('emite el aviso cuando la fecha valor llega al vencimiento (amortización Facturada)', () => {
+    // Fecha valor 12-feb: la cuota del 13-feb aún no se emite.
+    expect(planSincronizacion({ ...base, fecha: '2026-02-13', fechaValor: '2026-02-12', cuotas, facturas: [] }).crear).toEqual([]);
+    const p = planSincronizacion({ ...base, fecha: '2026-02-14', fechaValor: '2026-02-13', cuotas, facturas: [] });
+    expect(p.crear.map(a => [a.documento, a.fechaEmision, a.estatus, a.total])).toEqual([['AV-X-01', '2026-02-13', 'Exigible', 1_116]]);
     expect(p.crear[0].lineas.map(l => l.cve)).toEqual(['INTERES', 'IVA_INT', 'CAPITAL']);
   });
 
-  it('vencido sin pagar → Vencido; pagado en el devengo → Pagado', () => {
+  it('sin fecha valor usa el día anterior a la fecha operativa', () => {
+    expect(planSincronizacion({ ...base, fecha: '2026-02-13', cuotas, facturas: [] }).crear).toEqual([]);
+    expect(planSincronizacion({ ...base, fecha: '2026-02-14', cuotas, facturas: [] }).crear.map(a => a.estatus)).toEqual(['Exigible']);
+  });
+
+  it('el aviso con el estatus anterior pasa a Exigible el día del vencimiento', () => {
+    const p = planSincronizacion({ ...base, fecha: '2026-02-14', fechaValor: '2026-02-13', cuotas, facturas: [factura(1, '2026-02-13', 'Vencido')] });
+    expect(p.estatus).toEqual([{ id: 1, estatus: 'Exigible' }]);
+  });
+
+  it('pagado en parte: Parcial mientras no vence; Vencida si vence sin cubrir el 100 %', () => {
+    const abonado = factura(1, '2026-02-13', 'Exigible');
+    abonado.lineas = abonado.lineas.map(l => l.cve === 'INTERES' ? { ...l, pagado: 100 } : l);
+    expect(planSincronizacion({ ...base, fecha: '2026-02-14', fechaValor: '2026-02-13', cuotas, facturas: [abonado] }).estatus)
+      .toEqual([{ id: 1, estatus: 'Parcial' }]);
+    expect(planSincronizacion({ ...base, fecha: '2026-02-15', fechaValor: '2026-02-14', cuotas, facturas: [{ ...abonado, estatus: 'Parcial' }] }).estatus)
+      .toEqual([{ id: 1, estatus: 'Vencida' }]);
+  });
+
+  it('abono del devengo antes de vencer: el aviso se emite Parcial', () => {
+    const p = planSincronizacion({
+      ...base, fecha: '2026-02-06', fechaValor: '2026-02-05', facturas: [],
+      cuotas: [cuota(1, '2026-02-13', { estatus_cuota: 'PAGADA_PARCIAL', monto_pagado: 500 }), ...cuotas.slice(1)],
+    });
+    expect(p.crear.map(a => [a.numero, a.estatus])).toEqual([[1, 'Parcial']]);
+  });
+
+  it('pagada antes de vencer: se emite y queda Pagado, sea cual sea la fecha', () => {
+    const p = planSincronizacion({
+      ...base, fecha: '2026-02-06', fechaValor: '2026-02-05', facturas: [],
+      cuotas: [cuota(1, '2026-02-13', { estatus_cuota: 'PAGADA', monto_pagado: 1_116 }), ...cuotas.slice(1)],
+    });
+    expect(p.crear.map(a => [a.numero, a.estatus])).toEqual([[1, 'Pagada']]);
+  });
+
+  it('vencido sin pagar → Vencido al día siguiente del vencimiento; pagado en el devengo → Pagado', () => {
     const f1 = factura(1, '2026-02-13', 'Pendiente');
-    const vencido = planSincronizacion({ ...base, fecha: '2026-02-14', cuotas, facturas: [f1] });
-    expect(vencido.estatus).toEqual([{ id: 1, estatus: 'Vencido' }]);
+    const vencido = planSincronizacion({ ...base, fecha: '2026-02-15', fechaValor: '2026-02-14', cuotas, facturas: [f1] });
+    expect(vencido.estatus).toEqual([{ id: 1, estatus: 'Vencida' }]);
     const pagado = planSincronizacion({
       ...base, fecha: '2026-02-14', facturas: [{ ...f1, estatus: 'Vencido' }],
       cuotas: [cuota(1, '2026-02-13', { estatus_cuota: 'PAGADA', monto_pagado: 1_116 }), ...cuotas.slice(1)],
     });
-    expect(pagado.estatus).toEqual([{ id: 1, estatus: 'Pagado' }]);
+    expect(pagado.estatus).toEqual([{ id: 1, estatus: 'Pagada' }]);
   });
 
-  it('conserva Pagado si Cartera ya cobró y el devengo aún no; respeta avisos creados en Cartera', () => {
+  it('Pagada si Cartera ya cobró y el devengo aún no (migra el estatus anterior); respeta avisos creados en Cartera', () => {
     const conPago = factura(1, '2026-02-13', 'Pagado', { documento: 'FAC-1' });
     conPago.lineas = conPago.lineas.map(l => ({ ...l, pagado: l.monto }));
     const p = planSincronizacion({ ...base, fecha: '2026-02-20', cuotas, facturas: [conPago] });
-    expect(p.estatus).toEqual([]);
+    expect(p.estatus).toEqual([{ id: 1, estatus: 'Pagada' }]);
     expect(p.crear).toEqual([]);
+    expect(planSincronizacion({ ...base, fecha: '2026-02-20', cuotas, facturas: [{ ...conPago, estatus: 'Pagada' }] }).estatus).toEqual([]);
+  });
+
+  it('migra el aviso de liquidación pagado al estatus Pagada', () => {
+    const liq = factura(9, '2026-02-14', 'Pagado', { documento: 'LIQ-X-20260214', sub_tipo: 'Liquidacion' });
+    expect(planSincronizacion({ ...base, activo: false, fecha: '2026-02-20', cuotas: [], facturas: [liq] }).estatus).toEqual([{ id: 9, estatus: 'Pagada' }]);
+  });
+
+  it('estatusAviso(): Pagada al 100 % en cualquier fecha; Vencida gana a Parcial', () => {
+    const fv = '2026-02-13';
+    expect(estatusAviso({ total: 100, pagado: 0, vencimiento: fv, fechaValor: fv })).toBe('Exigible');
+    expect(estatusAviso({ total: 100, pagado: 40, vencimiento: fv, fechaValor: fv })).toBe('Parcial');
+    expect(estatusAviso({ total: 100, pagado: 40, vencimiento: '2026-02-12', fechaValor: fv })).toBe('Vencida');
+    expect(estatusAviso({ total: 100, pagado: 100, vencimiento: '2026-01-01', fechaValor: fv })).toBe('Pagada');
+    expect(estatusAviso({ total: 100, pagado: 100, vencimiento: '2026-03-01', fechaValor: fv })).toBe('Pagada');
   });
 
   it('reversión del cierre: borra el aviso propio sin pagos que aún no tocaba emitir', () => {
-    const p = planSincronizacion({ ...base, fecha: '2026-02-03', cuotas, facturas: [factura(1, '2026-02-13', 'Pendiente')] });
+    const p = planSincronizacion({ ...base, fecha: '2026-02-13', fechaValor: '2026-02-12', cuotas, facturas: [factura(1, '2026-02-13', 'Pendiente')] });
     expect(p.borrar).toEqual([1]);
   });
 
@@ -76,7 +126,7 @@ describe('planSincronizacion()', () => {
 
   it('pone al día el importe de un aviso sin pagos (IVA recalculado en el devengo)', () => {
     const p = planSincronizacion({
-      ...base, fecha: '2026-02-10', facturas: [factura(1, '2026-02-13', 'Pendiente')],
+      ...base, fecha: '2026-02-14', facturas: [factura(1, '2026-02-13', 'Pendiente')],
       cuotas: [cuota(1, '2026-02-13', { iva: 15.99 }), ...cuotas.slice(1)],
     });
     expect(p.montos).toEqual([{ id: 1, total: 1_115.99, lineas: [{ id: 12, monto: 15.99 }] }]);
